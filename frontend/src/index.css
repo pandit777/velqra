@@ -2,29 +2,6 @@
 @tailwind components;
 @tailwind utilities;
 
-.velqra-protected-notice {
-  position: fixed;
-  left: 50%;
-  bottom: 24px;
-  z-index: 2147483647;
-  transform: translateX(-50%);
-  border: 1px solid rgba(255, 255, 255, 0.25);
-  border-radius: 12px;
-  background: #173b32;
-  padding: 10px 16px;
-  color: white;
-  font-size: 13px;
-  font-weight: 700;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
-}
-
-@media print {
-  html,
-  body {
-    display: none !important;
-  }
-}
-
 /* ===== BASE RESET ===== */
 * {
   box-sizing: border-box;
