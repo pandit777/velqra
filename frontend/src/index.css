@@ -1832,7 +1832,9 @@ body {
 }
 
 .velqra-cart-panel {
-  max-width: 460px;
+  width: 100%;
+  max-width: 1440px;
+  min-height: 0;
   padding: clamp(20px, 4vw, 32px);
   animation: velqra-drawer-in 340ms cubic-bezier(.2,.7,.2,1) both;
 }
@@ -1842,12 +1844,6 @@ body {
   font-family: var(--velqra-editorial);
   font-size: 1.8rem;
   font-weight: 500;
-}
-
-.velqra-cart-panel > div:first-child > div:nth-child(2) > div {
-  border-color: var(--velqra-sand);
-  border-radius: 2px;
-  background: #f6f4ef;
 }
 
 .velqra-cart-panel button[type="submit"],

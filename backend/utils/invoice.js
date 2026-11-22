@@ -70,6 +70,7 @@ const generateInvoicePdf = order => new Promise((resolve, reject) => {
     delivery.landmark,
     [delivery.city, delivery.state].filter(Boolean).join(', '),
     delivery.pincode,
+    delivery.country,
     delivery.phone
   ].filter(Boolean).map(pdfText);
   document.font('Helvetica-Bold').fontSize(11).fillColor('#0f172a')

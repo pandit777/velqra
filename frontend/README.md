@@ -58,3 +58,4 @@ The frontend defaults to the same-origin `/api` path. Vite proxies local develop
 - Deploy `frontend` as the Vercel project root. Vercel builds to `dist` and rewrites client-side routes to `index.html`.
 - Set the Vercel build-time variable `VITE_API_URL` to the deployed backend's `/api` URL if it differs from the configured default.
 - Run `supabase/schema.sql` in the Supabase SQL Editor to create the app's tables, indexes, and policies. It is safe to run on an existing database; existing rows are preserved.
+- For an existing deployment, apply `20261121000000_guest_checkout.sql` after `20261118000000_atomic_order_inventory.sql` before deploying guest checkout. Supabase migrations are manual and are not run by Render or Vercel.

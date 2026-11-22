@@ -14,6 +14,7 @@ const crypto = require('crypto');
 const { generateInvoicePdf } = require('./utils/invoice');
 const { createPayuRequestHash, createPayuResponseHash } = require('./utils/payu');
 const { sendOtpFlow, verifyOtpFlow } = require('./utils/otpflow');
+const { normalizeInternationalPhone, normalizeIndianPhone } = require('./utils/phone');
 
 dotenv.config();
 
@@ -186,6 +187,8 @@ const otpTargetVerifyRateLimit = createRateLimiter({
   max: 10,
   keyGenerator: getOtpRateLimitIdentity
 });
+const guestCheckoutRateLimit = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 10 });
+const guestOrderRateLimit = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 60 });
 const noStore = (req, res, next) => {
   res.set({ 'Cache-Control': 'no-store', Pragma: 'no-cache' });
   next();
@@ -312,6 +315,8 @@ const matchesOtp = (expectedHash, suppliedOtp) => {
   return expected.length === supplied.length && crypto.timingSafeEqual(expected, supplied);
 };
 const requestMobileOtp = async (phone, purpose, testOtp) => {
+  const normalizedPhone = normalizeIndianPhone(phone);
+  if (!normalizedPhone) return { sent: false, reason: 'invalid_number' };
   if (smsTestMode) {
     return {
       sent: false,
@@ -322,7 +327,7 @@ const requestMobileOtp = async (phone, purpose, testOtp) => {
   }
   return sendOtpFlow({
     apiKey: otpFlowApiKey,
-    number: String(phone || '').replace(/\D/g, '').replace(/^91(?=\d{10}$)/, '').slice(-10),
+    number: normalizedPhone,
     purpose,
     ttl: 10,
     otpLength: 6
@@ -385,7 +390,13 @@ app.use(cors((req, cb) => {
     return cb(null, {
       origin: true,
       methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-      allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Idempotency-Key']
+      allowedHeaders: [
+        'Content-Type',
+        'Authorization',
+        'X-Requested-With',
+        'Idempotency-Key',
+        'X-Guest-Order-Token'
+      ]
     });
   }
   const error = new Error('Not allowed by CORS');
@@ -614,6 +625,32 @@ const requireAuth = async (req, res, next) => {
     next();
   } catch {
     return res.status(401).json({ success: false, message: 'Invalid session' });
+  }
+};
+const optionalAuth = async (req, res, next) => {
+  const token = req.headers.authorization?.split(' ')[1];
+  if (!token) {
+    req.userId = null;
+    return next();
+  }
+  try {
+    const decoded = jwt.verify(token, jwtSecret);
+    if (!decoded.userId) return res.status(401).json({ success: false, message: 'Invalid session' });
+    req.userId = decoded.userId;
+    return next();
+  } catch {
+    return res.status(401).json({ success: false, message: 'Invalid session' });
+  }
+};
+const hasGuestOrderAccess = (req, order) => {
+  if (!order || order.user_id) return false;
+  const token = req.get('X-Guest-Order-Token') || req.body?.guestOrderToken;
+  if (!token) return false;
+  try {
+    const decoded = jwt.verify(token, jwtSecret);
+    return decoded.purpose === 'guest-order-access' && decoded.orderId === order.id;
+  } catch {
+    return false;
   }
 };
 
@@ -2300,34 +2337,57 @@ app.post('/api/cart/sync', async (req, res) => {
 // =============================================
 // ORDER OTP — SMS only
 // =============================================
-app.post('/api/orders/send-otp', requireAuth, otpRequestRateLimit, otpTargetRequestRateLimit, noStore, async (req, res) => {
+app.post('/api/orders/send-otp', optionalAuth, otpRequestRateLimit, otpTargetRequestRateLimit, noStore, async (req, res) => {
   try {
     const userId = req.userId;
-    const { data: user } = await supabase.from('users')
-      .select('id, email, name, phone').eq('id', userId).single();
-    if (!user) return res.status(404).json({ success: false, message: 'User not found' });
-
-    if (!user.phone) return res.status(400).json({ success: false, message: 'No phone on account' });
+    const indianPhone = normalizeIndianPhone(req.body?.phone);
+    if (!indianPhone) {
+      return res.status(400).json({ success: false, message: 'A valid Indian mobile number is required for COD verification' });
+    }
+    const phone = `+91${indianPhone}`;
+    let user = null;
+    if (userId) {
+      const { data, error: userError } = await supabase.from('users')
+        .select('id, email, name').eq('id', userId).maybeSingle();
+      if (userError) throw userError;
+      if (!data) return res.status(404).json({ success: false, message: 'User not found' });
+      user = data;
+    } else {
+      const { error: cleanupError } = await supabase.from('guest_order_otps')
+        .delete().lt('expires_at', new Date().toISOString());
+      if (cleanupError) throw cleanupError;
+    }
     const otp = smsTestMode ? String(crypto.randomInt(100000, 1000000)) : '';
-    const smsResult = await requestMobileOtp(user.phone, 'order-confirmation', otp);
+    const smsResult = await requestMobileOtp(indianPhone, 'order-confirmation', otp);
     if (!smsResult.sent && smsResult.reason !== 'test_mode_skip') {
       return res.status(502).json({ success: false, message: 'Could not send order verification code. Please try again later.' });
     }
 
-    const { error: insertError } = await supabase.from('order_otps').upsert({
-      user_id: userId, email: user.email, phone: user.phone,
+    const otpData = {
+      phone,
       otp: smsResult.reason === 'test_mode_skip' ? hashOtp(otp) : smsResult.otpId,
       expires_at: smsResult.expiresAt,
       created_at: new Date().toISOString()
-    }, { onConflict: 'user_id' });
-
+    };
+    const challengeId = userId ? '' : crypto.randomUUID();
+    const { error: insertError } = userId
+      ? await supabase.from('order_otps').upsert({
+          ...otpData,
+          user_id: userId,
+          email: user.email || ''
+        }, { onConflict: 'user_id' })
+      : await supabase.from('guest_order_otps').insert({
+          ...otpData,
+          id: challengeId
+        });
     if (insertError) return res.status(500).json({ success: false, message: 'Failed to generate' });
 
     const response = {
       success: true, message: 'OTP sent to your mobile',
-      phone: user.phone, expiresAt: smsResult.expiresAt
+      phone, expiresAt: smsResult.expiresAt
     };
-    if (smsTestMode && user.phone) {
+    if (!userId) response.challengeId = challengeId;
+    if (smsTestMode) {
       response.otp = otp;
       response.devNote = 'SMS skipped (test mode). OTP shown for testing.';
     }
@@ -2338,18 +2398,32 @@ app.post('/api/orders/send-otp', requireAuth, otpRequestRateLimit, otpTargetRequ
   }
 });
 
-app.post('/api/orders/verify-otp', requireAuth, otpVerifyRateLimit, otpTargetVerifyRateLimit, noStore, async (req, res) => {
+app.post('/api/orders/verify-otp', optionalAuth, otpVerifyRateLimit, otpTargetVerifyRateLimit, noStore, async (req, res) => {
   try {
     const userId = req.userId;
-    const { otp } = req.body;
-    if (!otp) return res.status(400).json({ success: false, message: 'OTP required' });
-
-    const { data: otpData, error } = await supabase
-      .from('order_otps').select('*').eq('user_id', userId).single();
+    const { otp, challengeId } = req.body;
+    if (!/^\d{6}$/.test(String(otp || ''))) {
+      return res.status(400).json({ success: false, message: 'A 6-digit OTP is required' });
+    }
+    const guestPhone = normalizeIndianPhone(req.body?.phone);
+    if (!userId && (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(String(challengeId || '')) ||
+        !guestPhone)) {
+      return res.status(400).json({ success: false, message: 'Request a valid guest order OTP first' });
+    }
+    let otpQuery = userId
+      ? supabase.from('order_otps').select('*').eq('user_id', userId)
+      : supabase.from('guest_order_otps').select('*')
+        .eq('id', String(challengeId || ''))
+        .eq('phone', `+91${guestPhone}`);
+    const { data: otpData, error } = await otpQuery.maybeSingle();
 
     if (error || !otpData) return res.status(400).json({ success: false, message: 'No OTP. Request new.' });
     if (new Date() > new Date(otpData.expires_at)) {
-      await supabase.from('order_otps').delete().eq('user_id', userId);
+      if (userId) {
+        await supabase.from('order_otps').delete().eq('user_id', userId);
+      } else {
+        await supabase.from('guest_order_otps').delete().eq('id', otpData.id);
+      }
       return res.status(400).json({ success: false, message: 'OTP expired' });
     }
     const otpVerification = await verifyStoredOtp(otpData.otp, String(otp).trim());
@@ -2363,30 +2437,45 @@ app.post('/api/orders/verify-otp', requireAuth, otpVerifyRateLimit, otpTargetVer
       return res.status(400).json({ success: false, message: 'Invalid OTP' });
     }
 
-    const { data: consumedOtp, error: consumeError } = await supabase
-      .from('order_otps').delete().eq('user_id', userId)
-      .eq('otp', otpData.otp).select('user_id').maybeSingle();
+    const { data: consumedOtp, error: consumeError } = userId
+      ? await supabase.from('order_otps').delete().eq('user_id', userId)
+        .eq('otp', otpData.otp).select('user_id').maybeSingle()
+      : await supabase.from('guest_order_otps').delete().eq('id', otpData.id)
+        .eq('otp', otpData.otp).select('id').maybeSingle();
     if (consumeError) throw consumeError;
     if (!consumedOtp) {
       return res.status(409).json({ success: false, message: 'OTP already used. Request a new one.' });
     }
 
+    const indianPhone = normalizeIndianPhone(otpData.phone);
+    if (!indianPhone) {
+      return res.status(400).json({ success: false, message: 'Invalid OTP phone number. Request a new code.' });
+    }
+    const confirmationPhone = `+91${indianPhone}`;
     const confirmationTokenId = crypto.randomUUID();
     const confirmationExpiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
     const { error: confirmationTokenError } = await supabase
       .from('order_confirmation_tokens').insert({
         id: confirmationTokenId,
         user_id: userId,
+        phone: confirmationPhone,
         expires_at: confirmationExpiresAt
       });
     if (confirmationTokenError) throw confirmationTokenError;
 
     const orderConfirmToken = jwt.sign(
-      { userId, purpose: 'order-confirmation', jti: confirmationTokenId },
+      userId
+        ? { userId, purpose: 'order-confirmation', jti: confirmationTokenId, phone: confirmationPhone }
+        : { purpose: 'guest-order-confirmation', jti: confirmationTokenId, phone: confirmationPhone },
       jwtSecret, { expiresIn: '10m' }
     );
 
-    res.json({ success: true, message: 'OTP verified', orderConfirmToken });
+    res.json({
+      success: true,
+      message: 'OTP verified',
+      orderConfirmToken,
+      phone: confirmationPhone
+    });
   } catch (error) {
     console.error('Order verify error:', error);
     res.status(500).json({ success: false, message: 'Server error' });
@@ -2399,11 +2488,11 @@ app.post('/api/orders/verify-otp', requireAuth, otpVerifyRateLimit, otpTargetVer
 
 /**
  * POST /api/payment/payu/initiate
- * Auth: User (requireAuth)
+ * Auth: User session or guest order token
  * Body: { orderId }
  * Returns: { success, paymentUrl, params }
  */
-app.post('/api/payment/payu/initiate', requireAuth, noStore, async (req, res) => {
+app.post('/api/payment/payu/initiate', optionalAuth, noStore, async (req, res) => {
   try {
     if (!payuKey || !payuSalt) {
       return res.status(500).json({ success: false, message: 'PayU not configured on server' });
@@ -2422,7 +2511,9 @@ app.post('/api/payment/payu/initiate', requireAuth, noStore, async (req, res) =>
     if (orderErr || !order) {
       return res.status(404).json({ success: false, message: 'Order not found' });
     }
-    if (order.user_id !== req.userId) {
+    const authorized = Boolean(req.userId && order.user_id === req.userId) ||
+      hasGuestOrderAccess(req, order);
+    if (!authorized) {
       return res.status(403).json({ success: false, message: 'Not your order' });
     }
     if (order.payment_method !== 'online') {
@@ -2438,9 +2529,9 @@ app.post('/api/payment/payu/initiate', requireAuth, noStore, async (req, res) =>
     const productinfo = (order.items || []).map(item => item.name).join(', ').slice(0, 100) || 'AteliMarket Order';
     const firstname = String(delivery.fullName || order.user_name || 'Customer').slice(0, 60);
     const emailStr = String(order.user_email || delivery.email || '').trim().slice(0, 60);
-    const phoneStr = String(delivery.phone || '').replace(/\D/g, '').slice(-10);
+    const phoneStr = String(delivery.phone || '').replace(/\D/g, '');
     if (!Number.isFinite(Number(order.total)) || Number(order.total) <= 0 ||
-      !emailStr || !/^\d{10}$/.test(phoneStr)) {
+      !emailStr || !/^\d{7,15}$/.test(phoneStr)) {
       return res.status(400).json({ success: false, message: 'Order contact or total is invalid' });
     }
 
@@ -2463,7 +2554,7 @@ app.post('/api/payment/payu/initiate', requireAuth, noStore, async (req, res) =>
     });
     const { error: updateError } = await supabase.rpc('initiate_order_payment', {
       p_order_id: orderId,
-      p_user_id: req.userId,
+      p_user_id: order.user_id,
       p_reference_id: txnid,
       p_status_history: history
     });
@@ -2568,6 +2659,12 @@ const verifyAndUpdatePayuOrder = async (order) => {
   };
 };
 
+const payuReturnUrl = (order, params) => {
+  const query = new URLSearchParams(params);
+  if (order && !order.user_id) query.set('guestOrder', order.id);
+  return `${frontendUrl}/orders?${query.toString()}`;
+};
+
 /**
  * GET/POST /api/payment/payu/callback
  * PayU response is verified before redirecting back to the storefront.
@@ -2575,6 +2672,7 @@ const verifyAndUpdatePayuOrder = async (order) => {
  */
 const handlePayuCallback = async (req, res) => {
   let callbackTxnId = '';
+  let callbackOrder = null;
   try {
     const callbackData = req.method === 'GET' ? req.query : req.body;
     const {
@@ -2585,15 +2683,16 @@ const handlePayuCallback = async (req, res) => {
     callbackTxnId = String(txnid || '');
 
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(String(txnid || '')) || !hash) {
-      return res.redirect(`${frontendUrl}/orders?payment=failure&reason=missing_fields`);
+      return res.redirect(payuReturnUrl(null, { payment: 'failure', reason: 'missing_fields' }));
     }
 
     const { data: order, error: orderLookupError } = await supabase.from('orders')
       .select('*').eq('reference_id', String(txnid)).maybeSingle();
     if (orderLookupError) throw orderLookupError;
     if (!order || order.payment_method !== 'online') {
-      return res.redirect(`${frontendUrl}/orders?payment=failure&reason=txn_not_found`);
+      return res.redirect(payuReturnUrl(null, { payment: 'failure', reason: 'txn_not_found' }));
     }
+    callbackOrder = order;
 
     const calculatedHash = createPayuResponseHash({
       additionalCharges,
@@ -2614,17 +2713,17 @@ const handlePayuCallback = async (req, res) => {
     if (callbackKey !== payuKey || !matchesHash(calculatedHash, hash) ||
         !Number.isFinite(Number(amount)) || Number(amount).toFixed(2) !== Number(order.total).toFixed(2)) {
       console.error('PayU callback validation failed');
-      return res.redirect(`${frontendUrl}/orders?payment=failure&reason=hash_mismatch`);
+      return res.redirect(payuReturnUrl(order, { payment: 'failure', reason: 'hash_mismatch' }));
     }
 
     if (isOnlinePaymentVerified(order)) {
-      return res.redirect(`${frontendUrl}/orders?payment=success&txnid=${encodeURIComponent(txnid)}`);
+      return res.redirect(payuReturnUrl(order, { payment: 'success', txnid }));
     }
     if (order.status === 'Payment Failed') {
-      return res.redirect(`${frontendUrl}/orders?payment=failure&txnid=${encodeURIComponent(txnid)}`);
+      return res.redirect(payuReturnUrl(order, { payment: 'failure', txnid }));
     }
     if (order.status !== 'Payment Verification Pending') {
-      return res.redirect(`${frontendUrl}/orders?payment=failure&reason=invalid_order_state`);
+      return res.redirect(payuReturnUrl(order, { payment: 'failure', reason: 'invalid_order_state' }));
     }
 
     if (status === 'success') {
@@ -2633,16 +2732,16 @@ const handlePayuCallback = async (req, res) => {
           verification.amount.toFixed(2) !== Number(order.total).toFixed(2) ||
           (mihpayid && verification.mihpayid && String(mihpayid) !== verification.mihpayid)) {
         console.warn('PayU callback received before transaction was confirmed as captured');
-        return res.redirect(`${frontendUrl}/orders?payment=pending&txnid=${encodeURIComponent(txnid)}`);
+        return res.redirect(payuReturnUrl(order, { payment: 'pending', txnid }));
       }
 
       const confirmation = await markPayuOrderVerified(order, verification);
       if (!confirmation.order || !isOnlinePaymentVerified(confirmation.order)) {
-        return res.redirect(`${frontendUrl}/orders?payment=pending&txnid=${encodeURIComponent(txnid)}`);
+        return res.redirect(payuReturnUrl(order, { payment: 'pending', txnid }));
       }
     } else {
       if (status !== 'failure') {
-        return res.redirect(`${frontendUrl}/orders?payment=failure&reason=invalid_status`);
+        return res.redirect(payuReturnUrl(order, { payment: 'failure', reason: 'invalid_status' }));
       }
       const history = Array.isArray(order.status_history) ? [...order.status_history] : [];
       history.push({
@@ -2659,14 +2758,14 @@ const handlePayuCallback = async (req, res) => {
       if (releaseError) throw releaseError;
       if (!updatedOrder) throw new Error('Payment failure update returned no order');
       if (isOnlinePaymentVerified(updatedOrder)) {
-        return res.redirect(`${frontendUrl}/orders?payment=success&txnid=${encodeURIComponent(txnid)}`);
+        return res.redirect(payuReturnUrl(order, { payment: 'success', txnid }));
       }
     }
 
     if (status === 'success') {
-      return res.redirect(`${frontendUrl}/orders?payment=success&txnid=${encodeURIComponent(txnid)}`);
+      return res.redirect(payuReturnUrl(order, { payment: 'success', txnid }));
     }
-    return res.redirect(`${frontendUrl}/orders?payment=failure&txnid=${encodeURIComponent(txnid)}`);
+    return res.redirect(payuReturnUrl(order, { payment: 'failure', txnid }));
 
   } catch (err) {
     console.error('PayU callback processing failed:', err.message);
@@ -2677,6 +2776,9 @@ const handlePayuCallback = async (req, res) => {
     if (/^[A-Za-z0-9_-]{1,64}$/.test(callbackTxnId)) {
       pendingParams.set('txnid', callbackTxnId);
     }
+    if (callbackOrder && !callbackOrder.user_id) {
+      pendingParams.set('guestOrder', callbackOrder.id);
+    }
     res.redirect(`${frontendUrl}/orders?${pendingParams.toString()}`);
   }
 };
@@ -2686,7 +2788,7 @@ app.get('/api/payment/payu/callback', handlePayuCallback);
 // =============================================
 // ORDER ROUTES
 // =============================================
-app.post('/api/orders', requireAuth, async (req, res) => {
+app.post('/api/orders', optionalAuth, guestCheckoutRateLimit, async (req, res) => {
   try {
     console.log('📦 Creating order...');
 
@@ -2694,8 +2796,7 @@ app.post('/api/orders', requireAuth, async (req, res) => {
       items, total, paymentMethod, delivery, orderConfirmToken,
       attribution, marketingConsent
     } = req.body;
-    const userId = req.userId;
-    if (!userId) return res.status(401).json({ success: false, message: 'Invalid session' });
+    const userId = req.userId || null;
     if (!['cod', 'online'].includes(paymentMethod)) {
       return res.status(400).json({ success: false, message: 'Invalid payment method' });
     }
@@ -2711,7 +2812,13 @@ app.post('/api/orders', requireAuth, async (req, res) => {
       }
       try {
         const decodedToken = jwt.verify(orderConfirmToken, jwtSecret);
-        if (decodedToken.purpose !== 'order-confirmation' || decodedToken.userId !== userId ||
+        const expectedPurpose = userId ? 'order-confirmation' : 'guest-order-confirmation';
+        const tokenPhone = normalizeIndianPhone(decodedToken.phone);
+        const deliveryPhone = normalizeIndianPhone(delivery?.phone);
+        if (decodedToken.purpose !== expectedPurpose ||
+            (userId && decodedToken.userId !== userId) ||
+            (!userId && decodedToken.userId) ||
+            !deliveryPhone || tokenPhone !== deliveryPhone ||
             typeof decodedToken.jti !== 'string' ||
             !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(decodedToken.jti)) {
           return res.status(401).json({ success: false, message: 'Invalid confirmation token' });
@@ -2726,12 +2833,15 @@ app.post('/api/orders', requireAuth, async (req, res) => {
       return res.status(400).json({ success: false, message: 'A valid Idempotency-Key is required' });
     }
     if (paymentMethod === 'cod') {
-      const primaryPhone = String(delivery?.phone || '').replace(/\D/g, '');
-      const alternatePhone = String(delivery?.alternatePhone || '').replace(/\D/g, '');
-      if (!/^[6-9]\d{9}$/.test(alternatePhone)) {
+      const primaryPhone = normalizeIndianPhone(delivery?.phone);
+      const alternatePhone = normalizeIndianPhone(delivery?.alternatePhone);
+      if (delivery?.countryCode !== 'IN') {
+        return res.status(400).json({ success: false, message: 'Cash on Delivery is available only in India' });
+      }
+      if (!alternatePhone) {
         return res.status(400).json({ success: false, message: 'Alternate phone required for COD' });
       }
-      if (!/^[6-9]\d{9}$/.test(primaryPhone)) {
+      if (!primaryPhone) {
         return res.status(400).json({ success: false, message: 'Primary phone required' });
       }
     }
@@ -2746,21 +2856,31 @@ app.post('/api/orders', requireAuth, async (req, res) => {
       return res.status(400).json({ success: false, message: 'Delivery required' });
     }
 
-    const requiredFields = ['fullName', 'phone', 'address', 'city', 'state', 'pincode'];
+    const requiredFields = ['fullName', 'phone', 'address', 'city', 'state', 'pincode', 'country', 'countryCode'];
     const missingFields = requiredFields.filter(f => !String(delivery[f] || '').trim());
     if (missingFields.length > 0) {
       return res.status(400).json({ success: false, message: `Missing: ${missingFields.join(', ')}` });
     }
 
-    const { data: user, error: userError } = await supabase.from('users')
-      .select('id, name, email, phone').eq('id', userId).maybeSingle();
-    if (userError) throw userError;
-    if (!user) return res.status(401).json({ success: false, message: 'Account not found' });
-
-    const regPhone = String(user.phone || '').replace(/\D/g, '').replace(/^91(?=\d{10}$)/, '');
-    const delPhone = String(delivery.phone || '').replace(/\D/g, '').replace(/^91(?=\d{10}$)/, '');
-    if (!regPhone || delPhone !== regPhone) {
-      return res.status(400).json({ success: false, message: 'Phone must match registered' });
+    if (!/^[A-Z]{2}$/.test(String(delivery.countryCode || '')) ||
+        String(delivery.country).trim().length > 100) {
+      return res.status(400).json({ success: false, message: 'Invalid delivery country' });
+    }
+    const normalizedDeliveryPhone = normalizeInternationalPhone(delivery.phone);
+    if (!normalizedDeliveryPhone) {
+      return res.status(400).json({ success: false, message: 'A valid international phone number is required' });
+    }
+    let user = null;
+    if (userId) {
+      const { data, error: userError } = await supabase.from('users')
+        .select('id, name, email, phone').eq('id', userId).maybeSingle();
+      if (userError) throw userError;
+      if (!data) return res.status(401).json({ success: false, message: 'Account not found' });
+      user = data;
+    }
+    if (paymentMethod === 'online' &&
+        !String(user?.email || delivery.email || '').trim()) {
+      return res.status(400).json({ success: false, message: 'Email is required for online payment' });
     }
 
     const orderItems = [];
@@ -2830,9 +2950,11 @@ app.post('/api/orders', requireAuth, async (req, res) => {
     }
 
     const initialStatus = paymentMethod === 'online' ? 'Payment Verification Pending' : 'Pending';
+    const alternatePhone = normalizeIndianPhone(delivery.alternatePhone);
 
     const orderData = {
-      user_id: userId, user_name: user.name || 'User', user_email: user.email || '',
+      user_id: userId, user_name: user?.name || String(delivery.fullName || '').trim(),
+      user_email: user?.email || String(delivery.email || '').trim(),
       items: orderItems, total: calculatedTotal,
       payment_method: paymentMethod || 'cod',
       attribution: sanitizeOrderAttribution(attribution),
@@ -2840,14 +2962,16 @@ app.post('/api/orders', requireAuth, async (req, res) => {
       reference_id: null,
       delivery: {
         fullName: String(delivery.fullName || '').trim(),
-        phone: String(delivery.phone || '').replace(/\D/g, '').replace(/^91(?=\d{10}$)/, ''),
-        alternatePhone: String(delivery.alternatePhone || '').replace(/\D/g, '').replace(/^91(?=\d{10}$)/, ''),
+        phone: normalizedDeliveryPhone,
+        alternatePhone: alternatePhone ? `+91${alternatePhone}` : '',
         email: String(delivery.email || '').trim(),
         address: String(delivery.address || '').trim(),
         landmark: String(delivery.landmark || '').trim(),
         city: String(delivery.city || '').trim(),
         state: String(delivery.state || '').trim(),
         pincode: String(delivery.pincode || '').trim(),
+        country: String(delivery.country || '').trim(),
+        countryCode: String(delivery.countryCode || '').trim(),
         note: String(delivery.note || '').trim()
       },
       status: initialStatus,
@@ -2887,7 +3011,15 @@ app.post('/api/orders', requireAuth, async (req, res) => {
 
     console.log(`✅ Order placed: ${order.id}`);
     if (paymentMethod === 'cod' && creation.created) void sendMetaPurchaseEvent(order);
-    res.status(201).json({ success: true, message: 'Order placed', order: formatOrder(order) });
+    const response = { success: true, message: 'Order placed', order: formatOrder(order) };
+    if (!userId) {
+      response.guestOrderToken = jwt.sign(
+        { purpose: 'guest-order-access', orderId: order.id },
+        jwtSecret,
+        { expiresIn: '30d' }
+      );
+    }
+    res.status(201).json(response);
   } catch (error) {
     console.error('❌ Error creating order:', error);
     res.status(500).json({ success: false, message: 'Failed to place order' });
@@ -2939,6 +3071,22 @@ app.get('/api/orders', requireAuth, async (req, res) => {
     });
   } catch (error) {
     res.status(500).json({ success: false, message: 'Error' });
+  }
+});
+
+app.get('/api/guest/orders/:id', guestOrderRateLimit, noStore, async (req, res) => {
+  try {
+    const { data: order, error } = await supabase.from('orders')
+      .select('*').eq('id', req.params.id).maybeSingle();
+    if (error) throw error;
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
+    if (!hasGuestOrderAccess(req, order)) {
+      return res.status(403).json({ success: false, message: 'Invalid guest order access token' });
+    }
+    return res.json({ success: true, order: formatOrder(order) });
+  } catch (error) {
+    console.error('Guest order lookup failed:', error.message);
+    return res.status(500).json({ success: false, message: 'Could not load guest order' });
   }
 });
 
@@ -3184,12 +3332,12 @@ app.patch('/api/orders/:id/verify-payment', requireAdmin, async (req, res) => {
   }
 });
 
-app.post('/api/orders/:id/refresh-payment', requireAuth, payuStatusRefreshRateLimit, async (req, res) => {
+app.post('/api/orders/:id/refresh-payment', optionalAuth, payuStatusRefreshRateLimit, async (req, res) => {
   try {
     const { data: order, error } = await supabase.from('orders')
       .select('*').eq('id', req.params.id).maybeSingle();
     if (error) throw error;
-    if (!order || order.user_id !== req.userId) {
+    if (!order || (!(req.userId && order.user_id === req.userId) && !hasGuestOrderAccess(req, order))) {
       return res.status(404).json({ success: false, message: 'Order not found' });
     }
     if (order.payment_method !== 'online' || !order.reference_id) {

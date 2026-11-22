@@ -6,6 +6,8 @@ const MAX_IMAGE_SIZE = 5 * 1024 * 1024;
 const ALLOWED_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
 const REVIEW_CACHE_KEY_PREFIX = 'velqra_product_reviews_';
 const MAX_CACHED_REVIEWS = 30;
+const getUserToken = () =>
+  sessionStorage.getItem('velqra_user_token') || sessionStorage.getItem('velqra_token');
 
 const readReviewCache = (productId) => {
   try {
@@ -167,7 +169,7 @@ export default function ProductReviewsModal({ product, onClose, onLoginRequest, 
     };
 
     const loadEligibility = async () => {
-      const token = sessionStorage.getItem('velqra_token');
+      const token = getUserToken();
       if (!token) return;
       try {
         const { data } = await axios.get(
@@ -229,7 +231,7 @@ export default function ProductReviewsModal({ product, onClose, onLoginRequest, 
       return;
     }
 
-    const token = sessionStorage.getItem('velqra_token');
+    const token = getUserToken();
     if (!token) {
       setFormError('Please sign in to submit a review.');
       return;
@@ -322,7 +324,7 @@ export default function ProductReviewsModal({ product, onClose, onLoginRequest, 
         <div className="overflow-y-auto px-5 py-5 sm:px-7">
           <div className="mb-6 rounded-xl border border-slate-200 bg-slate-50 p-4">
             <h3 className="font-bold text-slate-900">Write a review</h3>
-            {!sessionStorage.getItem('velqra_token') ? (
+            {!getUserToken() ? (
               <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
                 <p className="text-sm text-slate-600">Sign in and review after your order is delivered.</p>
                 <button

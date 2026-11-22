@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { Routes, Route, useNavigate, Link, useLocation, useParams, Navigate } from 'react-router-dom';
 import axios from 'axios';
+import { Country, State } from 'country-state-city';
 import { downloadOrderInvoice } from './services/api';
 import { captureTrafficAttribution, getTrafficAttribution } from './lib/trafficAttribution';
 import { API_BASE, BACKEND_ORIGIN } from './config/app';
@@ -23,6 +24,8 @@ import velqraLogo from './assets/velqra-logo.png';
 // =============================================
 const API_URL = API_BASE;
 const AUTH_URL = `${API_URL}/auth`;
+const COUNTRIES = Country.getAllCountries().sort((left, right) => left.name.localeCompare(right.name));
+const DEFAULT_COUNTRY = COUNTRIES.find(country => country.isoCode === 'IN') || COUNTRIES[0];
 const PRODUCTS_CACHE_KEY = 'velqra_products_cache';
 const EXCHANGE_RATES_CACHE_KEY = 'velqra_exchange_rates';
 const ADMIN_SETUP_CACHE_KEY = 'velqra_admin_setup_complete';
@@ -84,7 +87,8 @@ const getShippingLabelHtml = (order) => {
     delivery.address,
     delivery.landmark,
     [delivery.city, delivery.state].filter(Boolean).join(', '),
-    delivery.pincode
+    delivery.pincode,
+    delivery.country
   ].filter(Boolean);
   const items = (order.items || []).map(item =>
     `<li><span>${escapeHtml(item.name || 'Product')}</span><strong>×${escapeHtml(item.qty || 1)}</strong></li>`
@@ -172,6 +176,15 @@ const getSessionUser = () => {
 
 const getRegisteredPhone = (user) =>
   String(user?.phone || user?.phoneNumber || '').replace(/\D/g, '').replace(/^91(?=\d{10}$)/, '').slice(-10);
+const getCountryCallingCode = country => String(country?.phonecode || '').replace(/\D/g, '');
+const formatInternationalPhone = (nationalNumber, country) => {
+  const callingCode = getCountryCallingCode(country);
+  const nationalDigits = String(nationalNumber || '').replace(/\D/g, '').replace(/^0+/, '');
+  const fullNumber = `${callingCode}${nationalDigits}`;
+  return callingCode && fullNumber.length >= 7 && fullNumber.length <= 15
+    ? `+${fullNumber}`
+    : '';
+};
 
 const normalizeCart = (items = []) => items.map(item => ({
   ...item,
@@ -1028,7 +1041,7 @@ const ReturnRequestModal = ({ isOpen, onClose, order, onSuccess }) => {
               </div>
               <button
                 type="submit"
-                disabled={loading || otp.length < 6}
+                disabled={loading || otp.length < 6 || (isGuest && !challengeId)}
                 className="w-full bg-[#0B3C5D] text-white font-bold py-3 rounded-xl text-sm hover:bg-[#07263b] disabled:opacity-50"
               >
                 {loading ? '⏳ Verifying...' : '✅ Verify OTP'}
@@ -1620,8 +1633,9 @@ const ForgotPasswordModal = ({ isOpen, onClose, onBackToLogin }) => {
 // ═══════════════════════════════════════════════════
 // 🆕 ORDER OTP MODAL
 // ═══════════════════════════════════════════════════
-const OrderOTPModal = ({ isOpen, onClose, onVerified }) => {
+const OrderOTPModal = ({ isOpen, onClose, onVerified, phone, isGuest }) => {
   const [otp, setOtp] = useState('');
+  const [challengeId, setChallengeId] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
@@ -1649,8 +1663,9 @@ const OrderOTPModal = ({ isOpen, onClose, onVerified }) => {
       setSuccess('');
       setTestModeOtp('');
       setTimer(0);
+      setChallengeId('');
     }
-  }, [isOpen]);
+  }, [isOpen, isGuest, phone]);
 
   const startTimer = () => {
     setTimer(60);
@@ -1662,12 +1677,14 @@ const OrderOTPModal = ({ isOpen, onClose, onVerified }) => {
     setError('');
     setSuccess('');
     setTestModeOtp('');
+    setChallengeId('');
     try {
       const token = sessionStorage.getItem('velqra_user_token');
-      const res = await axios.post(`${API_URL}/orders/send-otp`, {}, {
-        headers: { Authorization: `Bearer ${token}` }
+      const res = await axios.post(`${API_URL}/orders/send-otp`, { phone }, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {}
       });
       if (res.data.success) {
+        setChallengeId(res.data.challengeId || '');
         startTimer();
         if (res.data.otp) {
           setOtp(res.data.otp);
@@ -1698,8 +1715,11 @@ const OrderOTPModal = ({ isOpen, onClose, onVerified }) => {
     }
     try {
       const token = sessionStorage.getItem('velqra_user_token');
-      const res = await axios.post(`${API_URL}/orders/verify-otp`, { otp: otp.trim() }, {
-        headers: { Authorization: `Bearer ${token}` }
+      const res = await axios.post(`${API_URL}/orders/verify-otp`, {
+        otp: otp.trim(),
+        ...(isGuest ? { challengeId, phone } : {})
+      }, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {}
       });
       if (res.data.success) {
         setSuccess('✅ OTP verified! Placing order...');
@@ -1717,8 +1737,8 @@ const OrderOTPModal = ({ isOpen, onClose, onVerified }) => {
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 bg-slate-900/70 backdrop-blur-sm z-[60] flex items-center justify-center p-4" onClick={onClose}>
-      <div className="bg-white rounded-2xl max-w-md w-full p-6 border border-slate-100 shadow-2xl relative" onClick={(e) => e.stopPropagation()}>
+    <div className="fixed inset-0 z-[130] flex items-center justify-center overflow-y-auto bg-slate-900/70 p-4 backdrop-blur-sm" onClick={onClose}>
+      <div className="relative my-auto max-h-[calc(100dvh-2rem)] w-full max-w-md overflow-y-auto rounded-2xl border border-slate-100 bg-white p-6 shadow-2xl" onClick={(e) => e.stopPropagation()}>
         <button onClick={onClose} className="absolute top-4 right-4 text-slate-400 hover:text-black font-bold text-lg">✕</button>
         <div className="flex items-center gap-3 mb-1">
           <span className="text-2xl">🔐</span>
@@ -1750,7 +1770,10 @@ const OrderOTPModal = ({ isOpen, onClose, onVerified }) => {
             />
           </div>
           <div className="flex items-center justify-between text-xs">
-            <span className="text-slate-400">{timer > 0 ? `Resend in ${timer}s` : "Didn't get OTP?"}</span>
+            <span className="text-slate-400">
+              {timer > 0 ? `Resend in ${timer}s` : "Didn't get OTP?"}
+              {phone && ` · ${phone.slice(-4)}`}
+            </span>
             <button
               type="button"
               onClick={sendOrderOTP}
@@ -2617,11 +2640,13 @@ const ProductDetailPage = ({ addToCart, openCheckout, onOpenReviews, onReviewSum
 // =============================================
 // ORDERS PAGE
 // =============================================
-const OrdersPage = ({ onLoginRequest }) => {
+const OrdersPage = ({ onLoginRequest, onOpenReviews }) => {
   const { t, formatCurrency, language } = useLocalization();
   const [orders, setOrders] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [guestOrderId] = useState(() => new URLSearchParams(window.location.search).get('guestOrder') || '');
+  const [isGuestOrder, setIsGuestOrder] = useState(false);
   const [invoiceLoadingId, setInvoiceLoadingId] = useState(null);
   const [returnModalOrder, setReturnModalOrder] = useState(null);
   const [paymentCheckingId, setPaymentCheckingId] = useState(null);
@@ -2633,11 +2658,22 @@ const OrdersPage = ({ onLoginRequest }) => {
       const token = sessionStorage.getItem('velqra_user_token');
       
       if (!token) {
-        setError('Please login to view orders');
-        setLoading(false);
+        const guestOrderToken = guestOrderId && sessionStorage.getItem(`velqra_guest_order_token_${guestOrderId}`);
+        if (!guestOrderToken) {
+          setError('Please login to view orders');
+          return;
+        }
+        const { data } = await axios.get(`${API_URL}/guest/orders/${encodeURIComponent(guestOrderId)}`, {
+          headers: { 'X-Guest-Order-Token': guestOrderToken }
+        });
+        if (!data.success || !data.order) throw new Error(data.message || 'Could not load guest order');
+        setOrders([data.order]);
+        setIsGuestOrder(true);
+        setError('');
         return;
       }
 
+      setIsGuestOrder(false);
       const response = await axios.get(`${API_URL}/orders`, {
         headers: { Authorization: `Bearer ${token}` }
       });
@@ -2654,11 +2690,16 @@ const OrdersPage = ({ onLoginRequest }) => {
 
   const handlePaymentStatusCheck = async (orderId, automatic = false) => {
     const token = sessionStorage.getItem('velqra_user_token');
-    if (!token) {
+    const guestOrderToken = guestOrderId &&
+      sessionStorage.getItem(`velqra_guest_order_token_${guestOrderId}`);
+    if (!token && !guestOrderToken) {
       onLoginRequest();
       return;
     }
 
+    const headers = token
+      ? { Authorization: `Bearer ${token}` }
+      : { 'X-Guest-Order-Token': guestOrderToken };
     setPaymentCheckingId(orderId);
     try {
       const attempts = automatic ? 8 : 1;
@@ -2666,7 +2707,7 @@ const OrdersPage = ({ onLoginRequest }) => {
         const { data } = await axios.post(
           `${API_URL}/orders/${orderId}/refresh-payment`,
           {},
-          { headers: { Authorization: `Bearer ${token}` } }
+          { headers }
         );
         if (!data.success || !data.order) {
           throw new Error(data.message || 'Unable to refresh payment status');
@@ -2721,16 +2762,22 @@ const OrdersPage = ({ onLoginRequest }) => {
     const paymentStatus = params.get('payment');
     if (paymentStatus === 'success') {
       alert('✅ Payment successful! Your order is confirmed.');
-      window.history.replaceState({}, '', '/orders');
+      window.history.replaceState({}, '', guestOrderId
+        ? `/orders?guestOrder=${encodeURIComponent(guestOrderId)}`
+        : '/orders');
       fetchOrders();
     } else if (paymentStatus === 'failure') {
       alert('❌ Payment failed. You can retry from the order details.');
-      window.history.replaceState({}, '', '/orders');
+      window.history.replaceState({}, '', guestOrderId
+        ? `/orders?guestOrder=${encodeURIComponent(guestOrderId)}`
+        : '/orders');
       fetchOrders();
     } else if (paymentStatus === 'pending') {
       alert('⏳ PayU is still confirming the payment. Your order will update after PayU confirms it.');
       setPendingPaymentTxnId(params.get('txnid') || '');
-      window.history.replaceState({}, '', '/orders');
+      window.history.replaceState({}, '', guestOrderId
+        ? `/orders?guestOrder=${encodeURIComponent(guestOrderId)}`
+        : '/orders');
       fetchOrders();
     }
   }, []);
@@ -2909,6 +2956,8 @@ const OrdersPage = ({ onLoginRequest }) => {
         <div className="space-y-4">
           {orders.map((order) => {
             const isCOD = order.paymentMethod === 'cod';
+            const wasDelivered = order.status === 'Delivered' ||
+              (order.statusHistory || []).some(entry => entry?.status === 'Delivered');
             const statusDisplay = getStatusDisplay(order.status, order.paymentMethod);
             const statusBadgeClass = getStatusBadge(order.status, order.paymentMethod);
             const isCancellable = canCancelOrder(order);
@@ -2955,10 +3004,12 @@ const OrdersPage = ({ onLoginRequest }) => {
                           {paymentCheckingId === order._id ? 'Checking payment...' : 'Check payment'}
                         </button>
                       )}
-                    <Link to={`/orders/track/${order._id}`} className="bg-[#0B3C5D] text-white px-5 py-2 rounded-xl text-sm font-bold hover:bg-[#07263b] transition text-center whitespace-nowrap">
-                      {t('Track Order')} →
-                    </Link>
-                    {invoiceAvailable && (
+                    {!isGuestOrder && (
+                      <Link to={`/orders/track/${order._id}`} className="bg-[#0B3C5D] text-white px-5 py-2 rounded-xl text-sm font-bold hover:bg-[#07263b] transition text-center whitespace-nowrap">
+                        {t('Track Order')} →
+                      </Link>
+                    )}
+                    {!isGuestOrder && invoiceAvailable && (
                       <button
                         type="button"
                         onClick={() => handleInvoiceDownload(order._id)}
@@ -2968,12 +3019,12 @@ const OrdersPage = ({ onLoginRequest }) => {
                         {invoiceLoadingId === order._id ? t('Preparing PDF...') : t('Download Invoice PDF')}
                       </button>
                     )}
-                    {isCancellable && (
+                    {!isGuestOrder && isCancellable && (
                       <button onClick={() => handleCancelOrder(order._id)} className="bg-red-50 text-red-600 px-4 py-2 rounded-xl text-sm font-bold hover:bg-red-100 transition whitespace-nowrap">
                         {t('Cancel Order')}
                       </button>
                     )}
-                    {canRequestReturn(order) && (
+                    {!isGuestOrder && canRequestReturn(order) && (
                       <button
                         onClick={() => openReturnModal(order)}
                         className="bg-emerald-50 text-emerald-700 px-4 py-2 rounded-xl text-sm font-bold hover:bg-emerald-100 transition whitespace-nowrap"
@@ -3012,6 +3063,19 @@ const OrdersPage = ({ onLoginRequest }) => {
                               </div>
                             )}
                             <p className="text-[10px] text-slate-500">{formatCurrency(item.price)} × {item.qty}</p>
+                            {wasDelivered && !isGuestOrder && onOpenReviews &&
+                              (item.product_id || item.productId || item._id || item.id) && (
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenReviews({
+                                    ...item,
+                                    _id: item.product_id || item.productId || item._id || item.id
+                                  })}
+                                  className="mt-1 text-xs font-bold text-[#173b32] underline underline-offset-2 hover:text-[#0B3C5D]"
+                                >
+                                  {t('Write a review')}
+                                </button>
+                              )}
                           </div>
                           <span className="text-xs font-bold text-[#0B3C5D]">{formatCurrency(item.price * item.qty)}</span>
                         </div>
@@ -3425,9 +3489,12 @@ export default function App() {
   const localization = { language, currency, rates: exchangeRates, t, formatCurrency: formatPrice };
   const [products, setProducts] = useState(getCachedProducts);
   const [catalogLoading, setCatalogLoading] = useState(() => getCachedProducts().length === 0);
+  const [catalogError, setCatalogError] = useState('');
+  const productFetchInProgress = useRef(false);
   const [heroVideoCycle, setHeroVideoCycle] = useState(0);
   const heroVideoReachedEndRef = useRef(false);
   const [activeReviewsProduct, setActiveReviewsProduct] = useState(null);
+  const [pendingReviewProduct, setPendingReviewProduct] = useState(null);
   const [productStockDrafts, setProductStockDrafts] = useState({});
   const [stockUpdatingId, setStockUpdatingId] = useState(null);
   const [cart, setCart] = useState([]);
@@ -3715,15 +3782,20 @@ export default function App() {
     city: '',
     state: '',
     pincode: '',
+    country: DEFAULT_COUNTRY.name,
+    countryCode: DEFAULT_COUNTRY.isoCode,
     note: ''
   });
+  const selectedCountry = COUNTRIES.find(country => country.isoCode === deliveryForm.countryCode) || DEFAULT_COUNTRY;
+  const countryStates = State.getStatesOfCountry(selectedCountry.isoCode);
+  const deliveryPhone = formatInternationalPhone(deliveryForm.phone, selectedCountry);
 
   useEffect(() => {
     if (checkoutOpen) {
       const registeredPhone = getRegisteredPhone(currentUser);
       setDeliveryForm(prev => ({
         ...prev,
-        phone: registeredPhone
+        phone: registeredPhone || prev.phone
       }));
     }
   }, [checkoutOpen, currentUser?.phone]);
@@ -3741,7 +3813,7 @@ export default function App() {
       setCurrentUser(data.user);
       setDeliveryForm(prev => ({
         ...prev,
-        phone: getRegisteredPhone(data.user)
+        phone: getRegisteredPhone(data.user) || prev.phone
       }));
       sessionStorage.setItem('velqra_user', JSON.stringify(data.user));
     }).catch(() => {
@@ -3812,6 +3884,8 @@ export default function App() {
   const [adminSetupStatus, setAdminSetupStatus] = useState(() =>
     localStorage.getItem(ADMIN_SETUP_CACHE_KEY) === 'true' ? 'complete' : 'loading'
   );
+  const [adminSetupRetryCount, setAdminSetupRetryCount] = useState(0);
+  const adminSetupRequestInProgress = useRef(false);
   const [adminPasswordChangeRequired, setAdminPasswordChangeRequired] = useState(false);
   const [newAdminPassword, setNewAdminPassword] = useState('');
   const [confirmAdminPassword, setConfirmAdminPassword] = useState('');
@@ -3823,12 +3897,16 @@ export default function App() {
   const isAdminLoginPath = location.pathname === '/admin/login';
 
   const loadAdminSetupStatus = async () => {
+    if (adminSetupRequestInProgress.current) return;
+    adminSetupRequestInProgress.current = true;
     const setupWasCompleted = localStorage.getItem(ADMIN_SETUP_CACHE_KEY) === 'true';
     try {
       const { data } = await axios.get(`${API_URL}/admin/setup-status`);
       if (!data.success || typeof data.ready !== 'boolean') {
         throw new Error('Invalid admin setup status response');
       }
+      setAdminSetupRetryCount(0);
+      setAdminSetupError('');
       if (data.ready) {
         localStorage.setItem(ADMIN_SETUP_CACHE_KEY, 'true');
         setAdminSetupStatus('complete');
@@ -3836,14 +3914,29 @@ export default function App() {
         localStorage.removeItem(ADMIN_SETUP_CACHE_KEY);
         setAdminSetupStatus('required');
       }
-    } catch {
+    } catch (error) {
       setAdminSetupStatus(setupWasCompleted ? 'complete' : 'error');
+      if (!setupWasCompleted) {
+        setAdminSetupRetryCount(count => count + 1);
+        setAdminSetupError(error.response?.data?.message || error.message || 'The setup service is temporarily unavailable.');
+      }
+    } finally {
+      adminSetupRequestInProgress.current = false;
     }
   };
 
   useEffect(() => {
     loadAdminSetupStatus();
   }, []);
+
+  useEffect(() => {
+    if (adminSetupStatus !== 'error') return undefined;
+    const delay = Math.min(1000 * (2 ** Math.min(adminSetupRetryCount, 4)), 15000);
+    const retryTimer = window.setTimeout(() => {
+      void loadAdminSetupStatus();
+    }, delay);
+    return () => window.clearTimeout(retryTimer);
+  }, [adminSetupStatus, adminSetupRetryCount]);
 
   useEffect(() => {
     if (!isAdminLoggedIn) {
@@ -3943,6 +4036,8 @@ export default function App() {
       city: '',
       state: '',
       pincode: '',
+      country: DEFAULT_COUNTRY.name,
+      countryCode: DEFAULT_COUNTRY.isoCode,
       note: ''
     });
   };
@@ -4013,18 +4108,13 @@ export default function App() {
     setOrderSubmitError('');
 
     const token = sessionStorage.getItem('velqra_user_token');
-    if (!token) {
-      showToast('Please login to place order', 'error');
-      openUserAuth('login');
-      return;
-    }
 
     if (cart.length === 0) {
       showToast('Your cart is empty!', 'error');
       return;
     }
 
-    const requiredFields = ['fullName', 'phone', 'address', 'city', 'state', 'pincode'];
+    const requiredFields = ['fullName', 'phone', 'address', 'city', 'state', 'pincode', 'country'];
     const missing = requiredFields.find(field => !String(deliveryForm[field]).trim());
 
     if (missing) {
@@ -4032,15 +4122,23 @@ export default function App() {
       return;
     }
 
-    if (paymentMethod === 'cod' && !deliveryForm.alternatePhone.trim()) {
-      showToast('Enter an alternate phone number.', 'error');
+    if (!deliveryPhone) {
+      showToast('Enter a valid phone number for the selected country.', 'error');
       return;
     }
 
-    const registeredPhone = getRegisteredPhone(currentUser);
-    const deliveryPhone = String(deliveryForm.phone || '').replace(/\D/g, '').slice(-10);
-    if (!registeredPhone || deliveryPhone !== registeredPhone) {
-      showToast('Primary phone must match your registered mobile number.', 'error');
+    if (paymentMethod === 'cod' && selectedCountry.isoCode !== 'IN') {
+      showToast('Cash on Delivery is available only for India.', 'error');
+      return;
+    }
+
+    if (paymentMethod === 'online' && !String(deliveryForm.email || currentUser?.email || '').trim()) {
+      showToast('Enter an email address for online payment.', 'error');
+      return;
+    }
+
+    if (paymentMethod === 'cod' && !deliveryForm.alternatePhone.trim()) {
+      showToast('Enter an alternate phone number.', 'error');
       return;
     }
 
@@ -4073,14 +4171,18 @@ export default function App() {
       status: orderStatus,
       delivery: {
         fullName: deliveryForm.fullName,
-        phone: deliveryForm.phone,
-        alternatePhone: deliveryForm.alternatePhone,
+        phone: deliveryPhone,
+        alternatePhone: paymentMethod === 'cod'
+          ? formatInternationalPhone(deliveryForm.alternatePhone, selectedCountry)
+          : '',
         email: deliveryForm.email || currentUser?.email || '',
         address: deliveryForm.address,
         landmark: deliveryForm.landmark || '',
         city: deliveryForm.city,
         state: deliveryForm.state,
         pincode: deliveryForm.pincode,
+        country: deliveryForm.country,
+        countryCode: selectedCountry.isoCode,
         note: deliveryForm.note || ''
       }
     };
@@ -4098,7 +4200,7 @@ export default function App() {
           {
             headers: {
               'Content-Type': 'application/json',
-              'Authorization': `Bearer ${token}`,
+              ...(token ? { 'Authorization': `Bearer ${token}` } : {}),
               'Idempotency-Key': orderData.idempotencyKey
             }
           }
@@ -4111,24 +4213,33 @@ export default function App() {
         }
 
         const orderId = response.data.order._id;
+        const guestOrderToken = response.data.guestOrderToken || '';
+        if (guestOrderToken) {
+          sessionStorage.setItem(`velqra_guest_order_token_${orderId}`, guestOrderToken);
+        }
 
         // 2. Cart clear karo
         setCart([]);
         closeCart();
         resetCheckout();
-        fetchOrders();
+        if (token) fetchOrders();
 
         // 3. PayU redirect
         showToast('🔒 Redirecting to PayU secure payment...', 'info');
         const payuRes = await axios.post(
           `${API_URL}/payment/payu/initiate`,
-          { orderId },
-          { headers: { Authorization: `Bearer ${token}` } }
+          { orderId, guestOrderToken },
+          {
+            headers: {
+              ...(token ? { Authorization: `Bearer ${token}` } : {}),
+              ...(guestOrderToken ? { 'X-Guest-Order-Token': guestOrderToken } : {})
+            }
+          }
         );
 
         if (!payuRes.data.success) {
           showToast('Payment initiation failed. Check My Orders.', 'error');
-          setTimeout(() => navigate('/orders'), 1500);
+          setTimeout(() => navigate(token ? '/orders' : `/orders?guestOrder=${encodeURIComponent(orderId)}`), 1500);
           return;
         }
 
@@ -4160,6 +4271,7 @@ export default function App() {
       orderData,
       finalTotal,
       deliveryCharge,
+      isGuest: !token,
       cartSnapshot: [...cart]
     });
     setIsOrderOTPModalOpen(true);
@@ -4172,7 +4284,7 @@ export default function App() {
       setIsOrderOTPModalOpen(false);
       return;
     }
-    const { orderData, finalTotal, deliveryCharge, cartSnapshot } = pendingOrderData;
+    const { orderData, finalTotal, deliveryCharge, isGuest, cartSnapshot } = pendingOrderData;
 
     try {
       setPlacingOrder(true);
@@ -4184,7 +4296,7 @@ export default function App() {
         {
           headers: {
             'Content-Type': 'application/json',
-            'Authorization': `Bearer ${token}`,
+            ...(token ? { 'Authorization': `Bearer ${token}` } : {}),
             'Idempotency-Key': idempotencyKey
           }
         }
@@ -4192,26 +4304,37 @@ export default function App() {
 
       if (response.data.success) {
         const orderId = response.data.order._id;
+        const guestOrderToken = response.data.guestOrderToken || '';
+        if (guestOrderToken) {
+          sessionStorage.setItem(`velqra_guest_order_token_${orderId}`, guestOrderToken);
+        }
 
         setCart([]);
         closeCart();
         setIsOrderOTPModalOpen(false);
         setPendingOrderData(null);
         resetCheckout();
-        fetchOrders();
+        if (token) fetchOrders();
 
         if (paymentMethod === 'online') {
           showToast('🔒 Redirecting to PayU secure payment...', 'info');
           try {
             const payuRes = await axios.post(
               `${API_URL}/payment/payu/initiate`,
-              { orderId },
-              { headers: { Authorization: `Bearer ${token}` } }
+              { orderId, guestOrderToken },
+              {
+                headers: {
+                  ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                  ...(guestOrderToken ? { 'X-Guest-Order-Token': guestOrderToken } : {})
+                }
+              }
             );
 
             if (!payuRes.data.success) {
               showToast('Payment initiation failed. Order placed — check My Orders.', 'error');
-              setTimeout(() => navigate('/orders'), 1500);
+              setTimeout(() => navigate(isGuest
+                ? `/orders?guestOrder=${encodeURIComponent(orderId)}`
+                : '/orders'), 1500);
               return;
             }
 
@@ -4232,7 +4355,9 @@ export default function App() {
             return;
           } catch (payuErr) {
             showToast('Payment could not be initiated. Check My Orders.', 'error');
-            setTimeout(() => navigate('/orders'), 2000);
+            setTimeout(() => navigate(isGuest
+              ? `/orders?guestOrder=${encodeURIComponent(orderId)}`
+              : '/orders'), 2000);
             return;
           }
         } else {
@@ -4240,7 +4365,9 @@ export default function App() {
         }
 
         setTimeout(() => {
-          navigate('/orders');
+          navigate(isGuest
+            ? `/orders?guestOrder=${encodeURIComponent(orderId)}`
+            : '/orders');
         }, 2000);
       } else {
         showToast(response.data.message || 'Failed to place order', 'error');
@@ -4254,33 +4381,46 @@ export default function App() {
 
 
   const fetchProducts = async () => {
+    if (productFetchInProgress.current) return;
+    productFetchInProgress.current = true;
     setCatalogLoading(getCachedProducts().length === 0);
+    setCatalogError('');
     try {
       if (!isSupabaseConfigured) {
-        showToast('Add Supabase URL and anon key to load products', 'error');
-        return;
+        throw new Error('Add Supabase URL and anon key to load products.');
       }
-      const { data, error } = await supabase
-        .from('products')
-        .select('*');
-
-      if (error) throw error;
-
-      const productsData = (data || []).map(normalizeProduct);
+      let productsData = null;
+      let lastError = null;
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const { data, error } = await supabase.from('products').select('*');
+        if (!error) {
+          productsData = (data || []).map(normalizeProduct);
+          break;
+        }
+        lastError = error;
+        if (attempt < 3) {
+          await new Promise(resolve => window.setTimeout(resolve, 500 * (2 ** attempt)));
+        }
+      }
+      if (!productsData) throw lastError || new Error('Could not load products.');
       setProducts(productsData);
       localStorage.setItem(PRODUCTS_CACHE_KEY, JSON.stringify(productsData));
-    } catch (err) {
-      showToast('Failed to load products from Supabase', 'error');
+    } catch (error) {
+      const message = error.message || 'Failed to load products from Supabase.';
+      setCatalogError(message);
+      showToast(message, 'error');
     } finally {
+      productFetchInProgress.current = false;
       setCatalogLoading(false);
     }
   };
 
   useEffect(() => {
-    if (location.pathname === '/' || location.pathname === '/admin') {
-      fetchProducts();
+    if ((location.pathname === '/' || location.pathname === '/admin') &&
+        adminSetupStatus === 'complete') {
+      void fetchProducts();
     }
-  }, [location.pathname]);
+  }, [location.pathname, adminSetupStatus]);
 
   const syncGuestCart = async (token, user) => {
     if (!token || !user || user.role === 'admin' || cart.length === 0) return;
@@ -4608,6 +4748,10 @@ export default function App() {
       setUserEmail('');
       setUserPassword('');
       setIsAuthModalOpen(false);
+      if (userData.role !== 'admin' && pendingReviewProduct) {
+        setActiveReviewsProduct(pendingReviewProduct);
+        setPendingReviewProduct(null);
+      }
       showToast('✅ Login successful!', 'success');
     } catch (err) {
       const errorMsg = err.response?.data?.message || err.message || 'Login failed. Please try again.';
@@ -5289,7 +5433,7 @@ export default function App() {
             </h1>
             <p className="mt-2 text-sm text-slate-500">
               {adminSetupStatus === 'error'
-                ? 'The store cannot open until the admin setup service is reachable.'
+                ? 'The setup service is temporarily unavailable. This page will retry automatically.'
                 : changingPassword
                   ? 'Choose a new password to unlock the storefront.'
                   : 'Sign in as the admin and change the initial password before the storefront opens.'}
@@ -5297,13 +5441,16 @@ export default function App() {
           </div>
 
           {adminSetupStatus === 'error' ? (
-            <button
-              type="button"
-              onClick={loadAdminSetupStatus}
-              className="w-full rounded-xl bg-[#173b32] py-3 text-sm font-bold text-white"
-            >
-              Retry
-            </button>
+            <>
+              <p role="status" className="mb-3 text-xs text-slate-400">{adminSetupError}</p>
+              <button
+                type="button"
+                onClick={() => void loadAdminSetupStatus()}
+                className="w-full rounded-xl bg-[#173b32] py-3 text-sm font-bold text-white"
+              >
+                Retry now
+              </button>
+            </>
           ) : changingPassword ? (
             <form onSubmit={handleAdminPasswordChange} className="space-y-4">
               <label className="block text-xs font-bold uppercase tracking-wide text-slate-500">
@@ -5828,6 +5975,18 @@ export default function App() {
                             </div>
                           ))}
                         </div>
+                      ) : catalogError && products.length === 0 ? (
+                        <div role="alert" className="rounded-lg border border-amber-200 bg-white py-12 text-center">
+                          <p className="font-serif text-xl text-slate-800">{t('Products could not be loaded')}</p>
+                          <p className="mt-2 text-sm text-slate-500">{catalogError}</p>
+                          <button
+                            type="button"
+                            onClick={() => void fetchProducts()}
+                            className="mt-5 rounded-lg bg-[#173b32] px-5 py-2 text-sm font-bold text-white hover:bg-[#102a24]"
+                          >
+                            {t('Try again')}
+                          </button>
+                        </div>
                       ) : filteredProducts.length === 0 ? (
                         <div className="rounded-lg border border-neutral-200 bg-white py-16 text-center">
                           <p className="font-serif text-2xl">
@@ -5921,7 +6080,10 @@ export default function App() {
             isAdminLoggedIn ? <Navigate to="/admin" replace /> : <main className="min-h-[50vh]" />
           } />
 
-          <Route path="/orders" element={<OrdersPage onLoginRequest={() => openUserAuth('login')} />} />
+          <Route path="/orders" element={<OrdersPage
+            onLoginRequest={() => openUserAuth('login')}
+            onOpenReviews={setActiveReviewsProduct}
+          />} />
           <Route path="/orders/track/:orderId" element={<OrderTracking />} />
 
           <Route path="/admin" element={
@@ -6532,7 +6694,10 @@ export default function App() {
         <ProductReviewsModal
           product={activeReviewsProduct}
           onClose={() => setActiveReviewsProduct(null)}
-          onLoginRequest={() => openUserAuth('login')}
+          onLoginRequest={() => {
+            setPendingReviewProduct(activeReviewsProduct);
+            openUserAuth('login');
+          }}
           onReviewsUpdated={updateProductReviewSummary}
         />
       )}
@@ -6836,6 +7001,8 @@ export default function App() {
             {/* 🆕 ORDER OTP MODAL */}
       <OrderOTPModal
         isOpen={isOrderOTPModalOpen}
+        phone={pendingOrderData?.orderData?.delivery?.phone}
+        isGuest={pendingOrderData?.isGuest}
         onClose={() => {
           setIsOrderOTPModalOpen(false);
           setPendingOrderData(null);
@@ -6912,65 +7079,72 @@ export default function App() {
       {/* FULL-PAGE CART */}
       {isCartOpen && (
         <div
-          className="fixed inset-0 z-[110] flex bg-[#faf9f6]"
+          className="fixed inset-0 z-[110] flex overflow-y-auto bg-[#f7f5ef]"
           onClick={closeCart}
           role="dialog"
           aria-modal="true"
           aria-label={t('Cart')}
         >
           <div
-            className="velqra-cart-panel flex h-full w-full max-w-none flex-col bg-[#faf9f6] p-6 text-slate-900"
+            className="velqra-cart-panel mx-auto flex h-full w-full flex-col bg-[#f7f5ef] p-4 text-slate-900 sm:p-6 lg:p-8"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex-1 overflow-hidden flex flex-col">
-              <div className="mb-4 flex items-center justify-between border-b border-[#e3e0d8] pb-4">
-                <h2 className="relative top-1 text-lg font-black text-[#2e473b]">🛒 {t('Cart')}</h2>
-                <button type="button" onClick={closeCart} aria-label={t('Continue Shopping')} className="text-gray-400 hover:text-black font-bold text-lg">
-                  ✕
-                </button>
-              </div>
-
-              {cartLoading ? (
-                <div className="flex-1 flex flex-col items-center justify-center">
-                  <div className="mb-4 h-10 w-10 animate-spin rounded-full border-2 border-[#173b32]/15 border-t-[#173b32]" />
-                  <p className="text-sm font-medium text-slate-500">Loading your saved cart…</p>
-                </div>
-              ) : cart.length === 0 ? (
-                <div className="flex-1 flex flex-col items-center justify-center">
-                  <div className="text-6xl mb-4">🛍️</div>
-                  <p className="text-slate-400 text-sm font-medium">{t('Cart is empty')}</p>
-                </div>
-              ) : (
-                <div className="flex-1 overflow-y-auto space-y-3 pr-2">
-                  {cart.map(item => (
-                    <div key={getCartItemKey(item)} className="flex items-center justify-between bg-slate-50 border border-slate-100 p-3 rounded-xl hover:shadow-sm transition">
-                      <div className="flex items-center gap-3 flex-1 min-w-0">
-                        <img src={getProductDisplayImage(item)} alt={item.name} className="w-10 h-10 object-cover rounded-lg border border-slate-200" loading="lazy" />
-                        <div className="flex-1 min-w-0">
-                          <h4 className="font-bold text-xs text-slate-800 truncate">{item.name}</h4>
-                          {item.selectedAttributes && Object.keys(item.selectedAttributes).length > 0 && (
-                            <div className="text-[9px] text-slate-400 flex gap-1 flex-wrap">
-                              {Object.entries(item.selectedAttributes).map(([key, value]) => (
-                                value && <span key={key}>{key}: {value}</span>
-                              ))}
-                            </div>
-                          )}
-                          <p className="text-[11px] text-slate-400">{formatPrice(item.price)} × {item.qty}</p>
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-2 bg-white border border-slate-200 rounded-lg p-1 flex-shrink-0">
-                        <button onClick={() => updateQty(item, -1)} className="px-2 py-0.5 font-bold text-slate-400 hover:text-[#FF5722] text-xs transition">−</button>
-                        <span className="text-xs font-bold w-6 text-center">{item.qty}</span>
-                        <button onClick={() => updateQty(item, 1)} className="px-2 py-0.5 font-bold text-slate-400 hover:text-[#0B3C5D] text-xs transition">+</button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
+            <div className="mb-5 flex items-center justify-between border-b border-[#e3e0d8] pb-4">
+              <h2 className="relative top-1 text-2xl font-black text-[#2e473b]">{t('Your Cart')}</h2>
+              <button type="button" onClick={closeCart} aria-label={t('Continue Shopping')} className="text-gray-400 hover:text-black font-bold text-lg">
+                ✕
+              </button>
             </div>
 
-            {cart.length > 0 && (
-              <div className="border-t border-slate-100 pt-4 space-y-3 flex-shrink-0">
+            <div className="grid min-h-0 flex-1 grid-cols-1 gap-5 overflow-y-auto lg:grid-cols-[minmax(0,1.35fr)_minmax(360px,0.8fr)] lg:grid-rows-[minmax(0,1fr)] lg:gap-8 lg:overflow-hidden">
+              <section className="flex min-h-[240px] min-w-0 flex-col lg:overflow-y-auto lg:pr-2">
+                {cartLoading ? (
+                  <div className="flex-1 flex flex-col items-center justify-center">
+                    <div className="mb-4 h-10 w-10 animate-spin rounded-full border-2 border-[#173b32]/15 border-t-[#173b32]" />
+                    <p className="text-sm font-medium text-slate-500">Loading your saved cart…</p>
+                  </div>
+                ) : cart.length === 0 ? (
+                  <div className="flex-1 flex flex-col items-center justify-center">
+                    <div className="text-6xl mb-4">🛍️</div>
+                    <p className="text-slate-400 text-sm font-medium">{t('Cart is empty')}</p>
+                  </div>
+                ) : (
+                  <div className="space-y-3 pb-2 pr-1 sm:pr-2">
+                    {cart.map(item => (
+                      <div key={getCartItemKey(item)} className="flex items-center justify-between gap-3 rounded-2xl border border-[#e9e6de] bg-white p-3 shadow-sm transition hover:shadow-md sm:gap-5 sm:p-4">
+                        <div className="flex min-w-0 flex-1 items-center gap-3 sm:gap-4">
+                          <img src={getProductDisplayImage(item)} alt={item.name} className="h-14 w-14 rounded-xl border border-slate-200 object-cover sm:h-16 sm:w-16" loading="lazy" />
+                          <div className="flex-1 min-w-0">
+                            <h4 className="truncate text-sm font-bold text-slate-900 sm:text-base">{item.name}</h4>
+                            {item.selectedAttributes && Object.keys(item.selectedAttributes).length > 0 && (
+                              <div className="mt-1 flex flex-wrap gap-1 text-[10px] text-slate-500">
+                                {Object.entries(item.selectedAttributes).map(([key, value]) => (
+                                  value && <span key={key}>{key}: {value}</span>
+                                ))}
+                              </div>
+                            )}
+                            <p className="mt-1 text-xs text-slate-500">{formatPrice(item.price)} × {item.qty}</p>
+                          </div>
+                        </div>
+                        <div className="flex flex-shrink-0 items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 p-1">
+                          <button type="button" onClick={() => updateQty(item, -1)} aria-label={`Decrease ${item.name} quantity`} className="grid h-9 w-9 place-items-center rounded-lg text-lg font-bold text-slate-500 transition hover:bg-white hover:text-[#FF5722]">−</button>
+                          <span className="w-7 text-center text-sm font-bold">{item.qty}</span>
+                          <button type="button" onClick={() => updateQty(item, 1)} aria-label={`Increase ${item.name} quantity`} className="grid h-9 w-9 place-items-center rounded-lg text-lg font-bold text-slate-500 transition hover:bg-white hover:text-[#0B3C5D]">+</button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              {cart.length > 0 && (
+              <aside className="min-w-0 rounded-2xl border border-[#e3e0d8] bg-white p-4 shadow-[0_16px_50px_rgba(28,36,30,0.08)] sm:p-6 lg:min-h-0 lg:overflow-y-auto">
+                <div className="mb-4 flex items-center justify-between gap-3">
+                  <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-[#73786f]">{t('Order Summary')}</p>
+                  <span className="rounded-full bg-[#f2f1eb] px-3 py-1 text-xs font-bold text-[#2e473b]">
+                    {cart.length} {cart.length === 1 ? t('item') : t('items')}
+                  </span>
+                </div>
                 <div className="flex justify-between items-center text-sm">
                   <span className="text-slate-500">{t('Subtotal')}</span>
                   <span className="font-bold">{formatPrice(totalCartPrice)}</span>
@@ -6996,7 +7170,7 @@ export default function App() {
                   <p className="text-[10px] text-center text-amber-700">{t('Displayed prices use reference rates; checkout is charged in INR.')}</p>
                 )}
                 {checkoutOpen ? (
-                  <form onSubmit={handlePlaceOrder} className="space-y-3 max-h-[45vh] overflow-y-auto pr-1">
+                  <form onSubmit={handlePlaceOrder} className="space-y-3 pr-1">
                     {/* Delivery Form */}
                     <div className="rounded-xl border border-slate-200 p-3 bg-slate-50">
                       <p className="text-[10px] font-bold uppercase text-slate-400 mb-2">{t('Delivery Details')}</p>
@@ -7008,14 +7182,46 @@ export default function App() {
                           placeholder={t('Full Name *')}
                           className="w-full bg-white border border-slate-200 px-3 py-2 rounded-lg text-sm focus:outline-none focus:border-[#0B3C5D]"
                         />
-                        <input
+                        <select
                           required
-                          value={deliveryForm.phone || getRegisteredPhone(currentUser)}
-                          readOnly
-                          title="Registered phone number cannot be changed"
-                          placeholder={registeredPhoneLoading ? t('Loading registered phone...') : t('Phone Number *')}
-                          className="w-full bg-slate-100 border border-slate-200 px-3 py-2 rounded-lg text-sm text-slate-600 cursor-not-allowed"
-                        />
+                          value={selectedCountry.isoCode}
+                          aria-label={t('Country')}
+                          onChange={(e) => {
+                            const nextCountry = COUNTRIES.find(country => country.isoCode === e.target.value);
+                            if (!nextCountry) return;
+                            setDeliveryForm(prev => ({
+                              ...prev,
+                              country: nextCountry.name,
+                              countryCode: nextCountry.isoCode,
+                              phone: '',
+                              state: ''
+                            }));
+                            if (nextCountry.isoCode !== 'IN') setPaymentMethod('online');
+                          }}
+                          className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm focus:outline-none focus:border-[#0B3C5D]"
+                        >
+                          {COUNTRIES.map(country => (
+                            <option key={country.isoCode} value={country.isoCode}>{country.name}</option>
+                          ))}
+                        </select>
+                        <div className="flex overflow-hidden rounded-lg border border-slate-200 bg-white focus-within:border-[#0B3C5D]">
+                          <span className="flex items-center border-r border-slate-200 bg-slate-50 px-3 text-sm text-slate-600">
+                            +{getCountryCallingCode(selectedCountry)}
+                          </span>
+                          <input
+                            required
+                            type="tel"
+                            inputMode="tel"
+                            autoComplete="tel-national"
+                            value={deliveryForm.phone}
+                            onChange={(e) => setDeliveryForm(prev => ({
+                              ...prev,
+                              phone: e.target.value.replace(/\D/g, '').slice(0, Math.max(1, 15 - getCountryCallingCode(selectedCountry).length))
+                            }))}
+                            placeholder={registeredPhoneLoading ? t('Loading registered phone...') : t('Phone Number *')}
+                            className="min-w-0 flex-1 px-3 py-2 text-sm text-slate-900 focus:outline-none"
+                          />
+                        </div>
                         <input
                           required={paymentMethod === 'cod'}
                           type="tel"
@@ -7026,7 +7232,8 @@ export default function App() {
                         />
                         <input
                           type="email"
-                          value={deliveryForm.email}
+                          required={paymentMethod === 'online' && !currentUser?.email}
+                          value={deliveryForm.email || currentUser?.email || ''}
                           onChange={(e) => setDeliveryForm(prev => ({ ...prev, email: e.target.value }))}
                           placeholder={t('Email')}
                           className="w-full bg-white border border-slate-200 px-3 py-2 rounded-lg text-sm focus:outline-none focus:border-[#0B3C5D]"
@@ -7053,13 +7260,28 @@ export default function App() {
                             placeholder={t('City *')}
                             className="w-full bg-white border border-slate-200 px-3 py-2 rounded-lg text-sm focus:outline-none focus:border-[#0B3C5D]"
                           />
-                          <input
-                            required
-                            value={deliveryForm.state}
-                            onChange={(e) => setDeliveryForm(prev => ({ ...prev, state: e.target.value }))}
-                            placeholder={t('State *')}
-                            className="w-full bg-white border border-slate-200 px-3 py-2 rounded-lg text-sm focus:outline-none focus:border-[#0B3C5D]"
-                          />
+                          {countryStates.length > 0 ? (
+                            <select
+                              required
+                              value={deliveryForm.state}
+                              onChange={(e) => setDeliveryForm(prev => ({ ...prev, state: e.target.value }))}
+                              aria-label={t('State')}
+                              className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm focus:outline-none focus:border-[#0B3C5D]"
+                            >
+                              <option value="">{t('Select State *')}</option>
+                              {countryStates.map(state => (
+                                <option key={state.isoCode} value={state.name}>{state.name}</option>
+                              ))}
+                            </select>
+                          ) : (
+                            <input
+                              required
+                              value={deliveryForm.state}
+                              onChange={(e) => setDeliveryForm(prev => ({ ...prev, state: e.target.value }))}
+                              placeholder={t('State / Region *')}
+                              className="w-full bg-white border border-slate-200 px-3 py-2 rounded-lg text-sm focus:outline-none focus:border-[#0B3C5D]"
+                            />
+                          )}
                         </div>
                         <input
                           required
@@ -7081,18 +7303,20 @@ export default function App() {
                     {/* Payment Method */}
                     <div className="rounded-xl border border-slate-200 p-3 bg-slate-50">
                       <p className="text-[10px] font-bold uppercase text-slate-400 mb-2">{t('Payment Method')}</p>
-                      <div className="grid grid-cols-2 gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setPaymentMethod('cod')}
-                          className={`rounded-lg px-3 py-2 text-sm font-bold transition ${
-                            paymentMethod === 'cod'
-                              ? 'bg-[#0B3C5D] text-white shadow-md'
-                              : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
-                          }`}
-                        >
-                          💵 {t('Cash on Delivery')}
-                        </button>
+                      <div className={`grid gap-2 ${selectedCountry.isoCode === 'IN' ? 'grid-cols-2' : 'grid-cols-1'}`}>
+                        {selectedCountry.isoCode === 'IN' && (
+                          <button
+                            type="button"
+                            onClick={() => setPaymentMethod('cod')}
+                            className={`rounded-lg px-3 py-2 text-sm font-bold transition ${
+                              paymentMethod === 'cod'
+                                ? 'bg-[#0B3C5D] text-white shadow-md'
+                                : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
+                            }`}
+                          >
+                            💵 {t('Cash on Delivery')}
+                          </button>
+                        )}
 
                                                 <button
                           type="button"
@@ -7109,6 +7333,10 @@ export default function App() {
                         </button>
                       </div>
 
+                                            {selectedCountry.isoCode !== 'IN' && (
+                                              <p className="mt-2 text-xs text-amber-700">{t('Cash on Delivery is available only in India. International orders require online payment.')}</p>
+                                            )}
+
                                             {paymentMethod === 'online' && (
                         <div className="mt-3 rounded-xl border border-blue-200 bg-blue-50 p-4">
                           <div className="flex items-start gap-2">
@@ -7122,7 +7350,7 @@ export default function App() {
                           </div>
                         </div>
                       )}
-                    </div>
+                      </div>
 
                     <label className="flex items-start gap-2 text-xs text-slate-600">
                       <input
@@ -7179,8 +7407,9 @@ export default function App() {
                     ✅ {t('Proceed to Checkout')}
                   </button>
                 )}
-              </div>
-            )}
+              </aside>
+              )}
+            </div>
           </div>
         </div>
       )}

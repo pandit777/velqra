@@ -153,9 +153,18 @@ create table if not exists public.order_otps (
 
 create table if not exists public.order_confirmation_tokens (
   id uuid primary key,
-  user_id uuid not null references public.users (id) on delete cascade,
+  user_id uuid references public.users (id) on delete cascade,
+  phone text not null default '',
   expires_at timestamptz not null,
   consumed_at timestamptz,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.guest_order_otps (
+  id uuid primary key,
+  phone text not null,
+  otp text not null,
+  expires_at timestamptz not null,
   created_at timestamptz not null default now()
 );
 
@@ -242,6 +251,7 @@ alter table public.registration_otps enable row level security;
 alter table public.password_resets enable row level security;
 alter table public.order_otps enable row level security;
 alter table public.order_confirmation_tokens enable row level security;
+alter table public.guest_order_otps enable row level security;
 alter table public.bank_details enable row level security;
 alter table public.product_reviews enable row level security;
 alter table public.return_requests enable row level security;
@@ -251,6 +261,8 @@ revoke insert, update, delete on public.products from anon, authenticated;
 grant select on public.products to anon, authenticated;
 revoke all on public.order_confirmation_tokens from anon, authenticated;
 grant all on public.order_confirmation_tokens to service_role;
+revoke all on public.guest_order_otps from anon, authenticated;
+grant all on public.guest_order_otps to service_role;
 
 drop policy if exists products_public_read on public.products;
 create policy products_public_read
