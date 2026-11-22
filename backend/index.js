@@ -187,6 +187,16 @@ const otpTargetVerifyRateLimit = createRateLimiter({
   max: 10,
   keyGenerator: getOtpRateLimitIdentity
 });
+const savedAddressLookupRateLimit = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  keyGenerator: req => `saved-address:${req.userId}`
+});
+const postalCodeLookupRateLimit = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  keyGenerator: req => `postal-code:${req.ip}`
+});
 const guestCheckoutRateLimit = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 10 });
 const guestOrderRateLimit = createRateLimiter({ windowMs: 15 * 60 * 1000, max: 60 });
 const noStore = (req, res, next) => {
@@ -2335,8 +2345,85 @@ app.post('/api/cart/sync', async (req, res) => {
 });
 
 // =============================================
+// POSTAL CODE AND SAVED ADDRESS LOOKUPS
+// =============================================
+app.get('/api/location/pincode/:pincode', postalCodeLookupRateLimit, noStore, async (req, res) => {
+  const pincode = String(req.params.pincode || '').trim();
+  if (!/^\d{6}$/.test(pincode)) {
+    return res.status(400).json({ success: false, message: 'Enter a valid 6-digit Indian PIN code' });
+  }
+
+  try {
+    const response = await axios.get(
+      `https://api.postalpincode.in/pincode/${encodeURIComponent(pincode)}`,
+      { timeout: 5000 }
+    );
+    const result = Array.isArray(response.data) ? response.data[0] : null;
+    const postOffice = result?.Status === 'Success' && Array.isArray(result.PostOffice)
+      ? result.PostOffice.find(office => office.DeliveryStatus === 'Delivery') || result.PostOffice[0]
+      : null;
+    if (!postOffice) {
+      return res.status(404).json({ success: false, message: 'PIN code was not found' });
+    }
+
+    res.json({
+      success: true,
+      location: {
+        city: [postOffice.Block, postOffice.District, postOffice.Name]
+          .find(value => typeof value === 'string' && value.trim() && !/^n\/?a$/i.test(value.trim())) || '',
+        district: postOffice.District || '',
+        state: postOffice.State || '',
+        country: 'India',
+        countryCode: 'IN'
+      }
+    });
+  } catch (error) {
+    console.error('PIN code lookup failed:', error.message);
+    res.status(502).json({ success: false, message: 'PIN code lookup is temporarily unavailable' });
+  }
+});
+
 // ORDER OTP — SMS only
 // =============================================
+app.post('/api/orders/saved-address', requireAuth, savedAddressLookupRateLimit, noStore, async (req, res) => {
+  try {
+    const phone = normalizeInternationalPhone(req.body?.phone);
+    const pincode = String(req.body?.pincode || '').trim();
+    const countryCode = String(req.body?.countryCode || '').trim().toUpperCase();
+    if (!phone || !/^[A-Za-z0-9][A-Za-z0-9 -]{1,10}[A-Za-z0-9]$/.test(pincode) ||
+        !/^[A-Z]{2}$/.test(countryCode)) {
+      return res.status(400).json({ success: false, message: 'A valid phone, postal code, and country are required' });
+    }
+
+    const { data, error } = await supabase.from('orders')
+      .select('delivery')
+      .eq('user_id', req.userId)
+      .eq('delivery->>phone', phone)
+      .eq('delivery->>pincode', pincode)
+      .eq('delivery->>countryCode', countryCode)
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (error) throw error;
+
+    const delivery = data?.delivery;
+    res.json({
+      success: true,
+      delivery: delivery ? {
+        fullName: delivery.fullName || '',
+        address: delivery.address || '',
+        landmark: delivery.landmark || '',
+        city: delivery.city || '',
+        district: delivery.district || '',
+        state: delivery.state || ''
+      } : null
+    });
+  } catch (error) {
+    console.error('Saved address lookup failed:', error);
+    res.status(500).json({ success: false, message: 'Could not look up a saved address' });
+  }
+});
+
 app.post('/api/orders/send-otp', optionalAuth, otpRequestRateLimit, otpTargetRequestRateLimit, noStore, async (req, res) => {
   try {
     const userId = req.userId;
@@ -2968,6 +3055,7 @@ app.post('/api/orders', optionalAuth, guestCheckoutRateLimit, async (req, res) =
         address: String(delivery.address || '').trim(),
         landmark: String(delivery.landmark || '').trim(),
         city: String(delivery.city || '').trim(),
+        district: String(delivery.district || '').trim(),
         state: String(delivery.state || '').trim(),
         pincode: String(delivery.pincode || '').trim(),
         country: String(delivery.country || '').trim(),

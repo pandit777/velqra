@@ -33,6 +33,22 @@ const messages = {
   'Login': { hi: 'लॉग इन', pa: 'ਲਾਗ ਇਨ', te: 'లాగిన్', bn: 'লগ ইন' },
   'Logout': { hi: 'लॉग आउट', pa: 'ਲਾਗ ਆਉਟ', te: 'లాగ్ అవుట్', bn: 'লগ আউট' },
   'Orders': { hi: 'ऑर्डर', pa: 'ਆਰਡਰ', te: 'ఆర్డర్లు', bn: 'অর্ডার' },
+  'Checking for a saved address...': { hi: 'सहेजा गया पता खोजा जा रहा है...' },
+  'Saved address filled from your previous order.': { hi: 'पिछले ऑर्डर का सहेजा गया पता भर दिया गया है।' },
+  'Could not check your saved address. Please try changing the PIN and retry.': {
+    hi: 'सहेजा गया पता नहीं मिल सका। कृपया PIN बदलकर फिर कोशिश करें।'
+  },
+  'Sign in to securely autofill an address from a previous order.': {
+    hi: 'पिछले ऑर्डर का पता सुरक्षित रूप से भरने के लिए साइन इन करें।'
+  },
+  'Finding city, district and state...': { hi: 'शहर, ज़िला और राज्य खोजे जा रहे हैं...' },
+  'Location details filled from PIN code.': { hi: 'PIN code से स्थान की जानकारी भर दी गई है।' },
+  'PIN code not found. Please check it or enter location details manually.': {
+    hi: 'PIN code नहीं मिला। जाँचें या स्थान की जानकारी स्वयं भरें।'
+  },
+  'Could not look up this PIN code.': { hi: 'इस PIN code की जानकारी नहीं मिल सकी।' },
+  'District': { hi: 'ज़िला' },
+  'Try again': { hi: 'फिर कोशिश करें' },
   'Continue Shopping': { hi: 'खरीदारी जारी रखें', pa: 'ਖਰੀਦਦਾਰੀ ਜਾਰੀ ਰੱਖੋ', te: 'షాపింగ్ కొనసాగించండి', bn: 'কেনাকাটা চালিয়ে যান' },
   'Cart': { hi: 'कार्ट', pa: 'ਕਾਰਟ', te: 'కార్ట్', bn: 'কার্ট' },
   'BAG': { hi: 'बैग', pa: 'ਬੈਗ', te: 'బ్యాగ్', bn: 'ব্যাগ' },

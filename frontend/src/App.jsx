@@ -3769,6 +3769,11 @@ export default function App() {
 
   const [checkoutOpen, setCheckoutOpen] = useState(false);
   const [registeredPhoneLoading, setRegisteredPhoneLoading] = useState(false);
+  const [savedAddressLookupStatus, setSavedAddressLookupStatus] = useState('');
+  const savedAddressLookupRef = useRef('');
+  const [pincodeLookupStatus, setPincodeLookupStatus] = useState('');
+  const pincodeLookupRef = useRef('');
+  const [pincodeLookupAttempt, setPincodeLookupAttempt] = useState(0);
   const [isOrderOTPModalOpen, setIsOrderOTPModalOpen] = useState(false);
   const [pendingOrderData, setPendingOrderData] = useState(null);
   const [paymentMethod, setPaymentMethod] = useState('cod');
@@ -3782,6 +3787,7 @@ export default function App() {
     city: '',
     state: '',
     pincode: '',
+    district: '',
     country: DEFAULT_COUNTRY.name,
     countryCode: DEFAULT_COUNTRY.isoCode,
     note: ''
@@ -3789,6 +3795,117 @@ export default function App() {
   const selectedCountry = COUNTRIES.find(country => country.isoCode === deliveryForm.countryCode) || DEFAULT_COUNTRY;
   const countryStates = State.getStatesOfCountry(selectedCountry.isoCode);
   const deliveryPhone = formatInternationalPhone(deliveryForm.phone, selectedCountry);
+
+  useEffect(() => {
+    const pincode = String(deliveryForm.pincode || '').trim();
+    if (!checkoutOpen || selectedCountry.isoCode !== 'IN' || !/^\d{6}$/.test(pincode)) {
+      setPincodeLookupStatus('');
+      return undefined;
+    }
+
+    if (pincodeLookupRef.current === pincode) return undefined;
+    let active = true;
+    setPincodeLookupStatus('loading');
+    const timeout = setTimeout(async () => {
+      try {
+        const { data } = await axios.get(`${API_URL}/location/pincode/${encodeURIComponent(pincode)}`);
+        if (!active) return;
+        pincodeLookupRef.current = pincode;
+        if (!data.success || !data.location) {
+          setPincodeLookupStatus('not-found');
+          return;
+        }
+
+        const location = data.location;
+        const normalizedState = String(location.state || '').trim().toLowerCase().replace(/^nct of /, '');
+        const matchingState = State.getStatesOfCountry('IN').find(state =>
+          state.name.toLowerCase().replace(/^nct of /, '') === normalizedState
+        );
+        setDeliveryForm(prev => {
+          if (prev.pincode.trim() !== pincode || prev.countryCode !== 'IN') return prev;
+          return {
+            ...prev,
+            city: location.city || prev.city,
+            district: location.district || prev.district,
+            state: matchingState?.name || location.state || prev.state,
+            country: location.country || 'India',
+            countryCode: location.countryCode || 'IN'
+          };
+        });
+        setPincodeLookupStatus('found');
+      } catch (error) {
+        if (active) {
+          setPincodeLookupStatus(error.response?.status === 404 ? 'not-found' : 'error');
+        }
+      }
+    }, 350);
+
+    return () => {
+      active = false;
+      clearTimeout(timeout);
+    };
+  }, [checkoutOpen, deliveryForm.pincode, selectedCountry.isoCode, pincodeLookupAttempt]);
+
+  useEffect(() => {
+    const token = sessionStorage.getItem('velqra_user_token');
+    const pincode = String(deliveryForm.pincode || '').trim();
+    const validPincode = selectedCountry.isoCode === 'IN'
+      ? /^\d{6}$/.test(pincode)
+      : /^[A-Za-z0-9][A-Za-z0-9 -]{1,10}[A-Za-z0-9]$/.test(pincode);
+
+    if (!checkoutOpen || !token || currentUser?.role === 'admin' || !deliveryPhone || !validPincode) {
+      setSavedAddressLookupStatus('');
+      return undefined;
+    }
+
+    const lookupKey = `${deliveryPhone}:${selectedCountry.isoCode}:${pincode}`;
+    if (savedAddressLookupRef.current === lookupKey) return undefined;
+
+    let active = true;
+    setSavedAddressLookupStatus('loading');
+    const timeout = setTimeout(async () => {
+      try {
+        const { data } = await axios.post(
+          `${API_URL}/orders/saved-address`,
+          { phone: deliveryPhone, pincode, countryCode: selectedCountry.isoCode },
+          { headers: { Authorization: `Bearer ${token}` } }
+        );
+        if (!active) return;
+        savedAddressLookupRef.current = lookupKey;
+        if (data.success && data.delivery) {
+          setDeliveryForm(prev => {
+            if (prev.pincode.trim() !== pincode ||
+                formatInternationalPhone(prev.phone, selectedCountry) !== deliveryPhone) return prev;
+            return {
+              ...prev,
+              fullName: prev.fullName || data.delivery.fullName,
+              address: prev.address || data.delivery.address,
+              landmark: prev.landmark || data.delivery.landmark,
+              city: prev.city || data.delivery.city,
+              district: prev.district || data.delivery.district,
+              state: prev.state || data.delivery.state
+            };
+          });
+          setSavedAddressLookupStatus('found');
+        } else {
+          setSavedAddressLookupStatus('');
+        }
+      } catch {
+        if (active) setSavedAddressLookupStatus('error');
+      }
+    }, 400);
+
+    return () => {
+      active = false;
+      clearTimeout(timeout);
+    };
+  }, [
+    checkoutOpen,
+    deliveryPhone,
+    deliveryForm.pincode,
+    selectedCountry.isoCode,
+    currentUser?.role
+  ]);
 
   useEffect(() => {
     if (checkoutOpen) {
@@ -4023,6 +4140,11 @@ export default function App() {
 
   const resetCheckout = () => {
     setCheckoutOpen(false);
+    savedAddressLookupRef.current = '';
+    setSavedAddressLookupStatus('');
+    pincodeLookupRef.current = '';
+    setPincodeLookupStatus('');
+    setPincodeLookupAttempt(0);
     setPaymentMethod('cod');
     setMarketingConsent(false);
     setOrderSubmitError('');
@@ -4034,6 +4156,7 @@ export default function App() {
       address: '',
       landmark: '',
       city: '',
+      district: '',
       state: '',
       pincode: '',
       country: DEFAULT_COUNTRY.name,
@@ -4179,6 +4302,7 @@ export default function App() {
         address: deliveryForm.address,
         landmark: deliveryForm.landmark || '',
         city: deliveryForm.city,
+        district: deliveryForm.district,
         state: deliveryForm.state,
         pincode: deliveryForm.pincode,
         country: deliveryForm.country,
@@ -7194,7 +7318,10 @@ export default function App() {
                               country: nextCountry.name,
                               countryCode: nextCountry.isoCode,
                               phone: '',
-                              state: ''
+                              state: '',
+                              city: '',
+                              district: '',
+                              pincode: ''
                             }));
                             if (nextCountry.isoCode !== 'IN') setPaymentMethod('online');
                           }}
@@ -7238,6 +7365,52 @@ export default function App() {
                           placeholder={t('Email')}
                           className="w-full bg-white border border-slate-200 px-3 py-2 rounded-lg text-sm focus:outline-none focus:border-[#0B3C5D]"
                         />
+                        <input
+                          required
+                          value={deliveryForm.pincode}
+                          onChange={(e) => setDeliveryForm(prev => ({
+                            ...prev,
+                            pincode: selectedCountry.isoCode === 'IN'
+                              ? e.target.value.replace(/\D/g, '').slice(0, 6)
+                              : e.target.value
+                          }))}
+                          placeholder={t('Pincode *')}
+                          className="w-full bg-white border border-slate-200 px-3 py-2 rounded-lg text-sm focus:outline-none focus:border-[#0B3C5D]"
+                        />
+                        {pincodeLookupStatus === 'loading' && (
+                          <p className="text-xs text-slate-500">{t('Finding city, district and state...')}</p>
+                        )}
+                        {pincodeLookupStatus === 'found' && (
+                          <p className="text-xs text-emerald-700">{t('Location details filled from PIN code.')}</p>
+                        )}
+                        {pincodeLookupStatus === 'not-found' && (
+                          <p className="text-xs text-amber-700">{t('PIN code not found. Please check it or enter location details manually.')}</p>
+                        )}
+                        {pincodeLookupStatus === 'error' && (
+                          <div className="flex items-center justify-between gap-2 text-xs text-red-600">
+                            <span>{t('Could not look up this PIN code.')}</span>
+                            <button
+                              type="button"
+                              onClick={() => setPincodeLookupAttempt(prev => prev + 1)}
+                              className="font-semibold underline"
+                            >
+                              {t('Try again')}
+                            </button>
+                          </div>
+                        )}
+                        {savedAddressLookupStatus === 'loading' && (
+                          <p className="text-xs text-slate-500">{t('Checking for a saved address...')}</p>
+                        )}
+                        {savedAddressLookupStatus === 'found' && (
+                          <p className="text-xs text-emerald-700">{t('Saved address filled from your previous order.')}</p>
+                        )}
+                        {savedAddressLookupStatus === 'error' && (
+                          <p className="text-xs text-red-600">{t('Could not check your saved address. Please try changing the PIN and retry.')}</p>
+                        )}
+                        {!sessionStorage.getItem('velqra_user_token') &&
+                          savedAddressLookupStatus !== 'loading' && deliveryPhone && (
+                            <p className="text-xs text-slate-500">{t('Sign in to securely autofill an address from a previous order.')}</p>
+                          )}
                         <textarea
                           required
                           value={deliveryForm.address}
@@ -7269,6 +7442,9 @@ export default function App() {
                               className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm focus:outline-none focus:border-[#0B3C5D]"
                             >
                               <option value="">{t('Select State *')}</option>
+                              {deliveryForm.state && !countryStates.some(state => state.name === deliveryForm.state) && (
+                                <option value={deliveryForm.state}>{deliveryForm.state}</option>
+                              )}
                               {countryStates.map(state => (
                                 <option key={state.isoCode} value={state.name}>{state.name}</option>
                               ))}
@@ -7284,10 +7460,9 @@ export default function App() {
                           )}
                         </div>
                         <input
-                          required
-                          value={deliveryForm.pincode}
-                          onChange={(e) => setDeliveryForm(prev => ({ ...prev, pincode: e.target.value }))}
-                          placeholder={t('Pincode *')}
+                          value={deliveryForm.district}
+                          onChange={(e) => setDeliveryForm(prev => ({ ...prev, district: e.target.value }))}
+                          placeholder={t('District')}
                           className="w-full bg-white border border-slate-200 px-3 py-2 rounded-lg text-sm focus:outline-none focus:border-[#0B3C5D]"
                         />
                         <textarea
