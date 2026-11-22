@@ -13,6 +13,7 @@ const multer = require('multer');
 const crypto = require('crypto');
 const { generateInvoicePdf } = require('./utils/invoice');
 const { createPayuRequestHash, createPayuResponseHash } = require('./utils/payu');
+const { sendOtpFlow, verifyOtpFlow } = require('./utils/otpflow');
 
 dotenv.config();
 
@@ -200,22 +201,17 @@ const jwtSecret = process.env.JWT_SECRET || '';
 const initialAdminPassword = process.env.INITIAL_ADMIN_PASSWORD || '';
 const legacyAdminPassword = process.env.LEGACY_ADMIN_PASSWORD || '';
 
-const fast2smsApiKey = process.env.FAST2SMS_API_KEY;
+const otpFlowApiKey = process.env.OTPFLOW_KEY || '';
 const smsTestMode = process.env.NODE_ENV !== 'production' &&
   (process.env.SMS_TEST_MODE || 'true').toLowerCase() === 'true';
-const smsTestNumbers = (process.env.SMS_TEST_NUMBERS || '')
-  .split(',')
-  .map(n => String(n).replace(/\D/g, '').slice(-10))
-  .filter(n => /^[6-9]\d{9}$/.test(n));
 
 console.log('🚀 Starting VELQRA Backend...');
 console.log(`📍 Environment: ${process.env.NODE_ENV || 'development'}`);
 console.log(`🔗 Supabase: ${supabaseUrl ? '✅' : '❌'}`);
-console.log(`📱 Fast2SMS: ${fast2smsApiKey ? '✅' : '❌'}`);
+console.log(`📱 OTPFlow: ${otpFlowApiKey ? '✅' : '❌'}`);
 console.log(`🧪 SMS Test Mode: ${smsTestMode ? 'ON' : 'OFF'}`);
-console.log(`📱 SMS test numbers configured: ${smsTestNumbers.length}`);
 if (smsTestMode) {
-  console.log('ℹ️ SMS test mode: outgoing SMS is disabled; OTPs are available locally.');
+  console.log('ℹ️ SMS test mode: OTPFlow requests are disabled; OTPs are available locally.');
 }
 console.log('✉️ Registration email OTP: disabled (mobile OTP only)');
 console.log(`💳 PayU: ${payuKey ? '✅' : '❌'}`);
@@ -315,6 +311,33 @@ const matchesOtp = (expectedHash, suppliedOtp) => {
   const supplied = Buffer.from(hashOtp(suppliedOtp), 'hex');
   return expected.length === supplied.length && crypto.timingSafeEqual(expected, supplied);
 };
+const requestMobileOtp = async (phone, purpose, testOtp) => {
+  if (smsTestMode) {
+    return {
+      sent: false,
+      reason: 'test_mode_skip',
+      otp: testOtp,
+      expiresAt: new Date(Date.now() + 10 * 60 * 1000).toISOString()
+    };
+  }
+  return sendOtpFlow({
+    apiKey: otpFlowApiKey,
+    number: String(phone || '').replace(/\D/g, '').replace(/^91(?=\d{10}$)/, '').slice(-10),
+    purpose,
+    ttl: 10,
+    otpLength: 6
+  });
+};
+const verifyStoredOtp = async (storedOtp, suppliedOtp) => {
+  if (/^[a-f0-9]{64}$/i.test(String(storedOtp || ''))) {
+    return { verified: matchesOtp(storedOtp, suppliedOtp) };
+  }
+  return verifyOtpFlow({
+    apiKey: otpFlowApiKey,
+    otpId: storedOtp,
+    otp: suppliedOtp
+  });
+};
 const matchesHash = (expectedHash, suppliedHash) => {
   if (!/^[a-f0-9]{128}$/i.test(String(expectedHash || '')) ||
       !/^[a-f0-9]{128}$/i.test(String(suppliedHash || ''))) return false;
@@ -322,61 +345,6 @@ const matchesHash = (expectedHash, suppliedHash) => {
   const supplied = Buffer.from(suppliedHash, 'hex');
   return crypto.timingSafeEqual(expected, supplied);
 };
-
-async function sendFast2SMS(phoneNumber, otpCode, name = 'User') {
-  const normalizedPhone = String(phoneNumber || '').replace(/\D/g, '').replace(/^91(?=\d{10}$)/, '').slice(-10);
-  if (!/^[6-9]\d{9}$/.test(normalizedPhone)) {
-    return { sent: false, reason: 'invalid_phone' };
-  }
-
-  // Test mode must not make live provider requests, even for configured test numbers.
-  if (smsTestMode) {
-    return { sent: false, reason: 'test_mode_skip', otp: otpCode };
-  }
-
-  if (!fast2smsApiKey) {
-    console.error('❌ Fast2SMS API key missing');
-    return { sent: false, reason: 'no_api_key' };
-  }
-
-  try {
-    const message = `Aapka VELQRA OTP code ${otpCode} hai. Valid 10 min. Kisi ke sath share na karein.`;
-    const response = await axios.get('https://www.fast2sms.com/dev/bulkV2', {
-      params: {
-        route: 'q',
-        message,
-        language: 'english',
-        flash: 0,
-        numbers: normalizedPhone,
-      },
-      headers: { authorization: fast2smsApiKey },
-      timeout: 15000,
-    });
-
-    if (response.data?.return === true) {
-      return { sent: true, reason: 'success' };
-    }
-
-    console.error('Fast2SMS rejected the OTP request');
-    return { sent: false, reason: 'api_error' };
-  } catch (error) {
-    const providerMessage = error.response?.data?.message;
-    const safeProviderMessage = (typeof providerMessage === 'string'
-      ? providerMessage
-      : Array.isArray(providerMessage) ? providerMessage.join(' ') : '')
-      .split(fast2smsApiKey || '\0').join('[redacted]')
-      .split(normalizedPhone).join('[phone]')
-      .split(otpCode).join('[otp]')
-      .replace(/\s+/g, ' ')
-      .slice(0, 200);
-    console.error('❌ Fast2SMS EXCEPTION:', {
-      status: error.response?.status,
-      code: error.code,
-      ...(safeProviderMessage ? { providerMessage: safeProviderMessage } : {})
-    });
-    return { sent: false, reason: 'exception' };
-  }
-}
 
 // =============================================
 // CORS
@@ -928,7 +896,7 @@ app.post('/api/auth/register', otpRequestRateLimit, otpTargetRequestRateLimit, a
     if (!/^[6-9]\d{9}$/.test(normalizedPhone)) {
       return res.status(400).json({ success: false, message: 'Valid 10-digit phone required' });
     }
-    if (!fast2smsApiKey && !smsTestMode) {
+    if (!otpFlowApiKey && !smsTestMode) {
       return res.status(503).json({ success: false, message: 'Mobile verification is temporarily unavailable' });
     }
 
@@ -952,13 +920,17 @@ app.post('/api/auth/register', otpRequestRateLimit, otpTargetRequestRateLimit, a
       return res.status(429).json({ success: false, message: 'Please wait before requesting another verification code' });
     }
 
-    const smsOtp = String(crypto.randomInt(100000, 1000000));
-    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+    const smsOtp = smsTestMode ? String(crypto.randomInt(100000, 1000000)) : '';
+    const smsResult = await requestMobileOtp(normalizedPhone, 'registration', smsOtp);
+    if (!smsResult.sent && smsResult.reason !== 'test_mode_skip') {
+      return res.status(502).json({ success: false, message: 'Could not send mobile verification code. Please try again later.' });
+    }
+
     const passwordHash = await bcrypt.hash(password, 12);
     const { error: otpError } = await supabase.from('registration_otps').upsert({
       email: normalizedPhone,
-      otp: hashOtp(smsOtp),
-      expires_at: expiresAt.toISOString(),
+      otp: smsResult.reason === 'test_mode_skip' ? hashOtp(smsOtp) : smsResult.otpId,
+      expires_at: smsResult.expiresAt,
       created_at: new Date().toISOString(),
       data: {
         name: cleanName,
@@ -972,17 +944,11 @@ app.post('/api/auth/register', otpRequestRateLimit, otpTargetRequestRateLimit, a
 
     if (otpError) return res.status(500).json({ success: false, message: 'Failed to generate OTP' });
 
-    const smsResult = await sendFast2SMS(normalizedPhone, smsOtp, cleanName);
-    if (!smsResult.sent && smsResult.reason !== 'test_mode_skip') {
-      await supabase.from('registration_otps').delete().eq('email', normalizedPhone);
-      return res.status(502).json({ success: false, message: 'Could not send mobile verification code. Please try again later.' });
-    }
-
     const response = {
       success: true,
       message: 'Verification code sent to your mobile number.',
       phone: normalizedPhone.slice(-4).padStart(normalizedPhone.length, '*'),
-      expiresAt
+      expiresAt: smsResult.expiresAt
     };
     if (smsResult.reason === 'test_mode_skip') response.smsOtp = smsOtp;
     if (smsResult.reason === 'test_mode_skip') {
@@ -1016,7 +982,14 @@ app.post('/api/auth/verify-registration', otpVerifyRateLimit, otpTargetVerifyRat
       return res.status(400).json({ success: false, message: 'OTP expired' });
     }
     const pendingData = otpData.data || {};
-    if (!matchesOtp(otpData.otp, smsOtp)) {
+    const otpVerification = await verifyStoredOtp(otpData.otp, smsOtp);
+    if (otpVerification.unavailable) {
+      return res.status(502).json({ success: false, message: 'Mobile verification is temporarily unavailable' });
+    }
+    if (otpVerification.rateLimited) {
+      return res.status(429).json({ success: false, message: 'Too many verification attempts. Request a new code.' });
+    }
+    if (!otpVerification.verified) {
       const attempts = Number(pendingData.attempts || 0) + 1;
       if (attempts >= 5) {
         await supabase.from('registration_otps').delete().eq('email', normalizedPhone);
@@ -1090,17 +1063,15 @@ app.post('/api/auth/resend-registration-otp', otpRequestRateLimit, otpTargetRequ
       return res.status(429).json({ success: false, message: 'Please wait before requesting another verification code' });
     }
 
-    const smsOtp = String(crypto.randomInt(100000, 1000000));
-    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
-
-    const smsResult = await sendFast2SMS(pendingData.phone || normalizedPhone, smsOtp, pendingData.name || 'Customer');
+    const smsOtp = smsTestMode ? String(crypto.randomInt(100000, 1000000)) : '';
+    const smsResult = await requestMobileOtp(pendingData.phone || normalizedPhone, 'registration', smsOtp);
     if (!smsResult.sent && smsResult.reason !== 'test_mode_skip') {
       return res.status(502).json({ success: false, message: 'Could not resend mobile verification code. Please try again later.' });
     }
 
     const { error: updateError } = await supabase.from('registration_otps').update({
-      otp: hashOtp(smsOtp),
-      expires_at: expiresAt.toISOString(),
+      otp: smsResult.reason === 'test_mode_skip' ? hashOtp(smsOtp) : smsResult.otpId,
+      expires_at: smsResult.expiresAt,
       updated_at: new Date().toISOString(),
       data: {
         ...pendingData,
@@ -1110,7 +1081,11 @@ app.post('/api/auth/resend-registration-otp', otpRequestRateLimit, otpTargetRequ
     }).eq('email', normalizedPhone);
     if (updateError) throw updateError;
 
-    const response = { success: true, message: 'Mobile verification code resent', expiresAt };
+    const response = {
+      success: true,
+      message: 'Mobile verification code resent',
+      expiresAt: smsResult.expiresAt
+    };
     if (smsResult.reason === 'test_mode_skip') response.smsOtp = smsOtp;
     if (smsResult.reason === 'test_mode_skip') {
       response.devNote = 'Verification codes are shown only in non-production test mode.';
@@ -1240,37 +1215,24 @@ app.post('/api/auth/forgot-password', otpRequestRateLimit, otpTargetRequestRateL
       return res.json({ success: true, message: 'If an account exists, a verification code will be sent.' });
     }
 
-    const otp = String(crypto.randomInt(100000, 1000000));
-    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
-
-    const { error: deleteError } = await supabase
-      .from('password_resets')
-      .delete()
-      .ilike('email', user.email);
-    if (deleteError) throw deleteError;
-
-    const { error: insertError } = await supabase.from('password_resets').insert({
-      email: user.email,
-      otp: hashOtp(otp),
-      expires_at: expiresAt.toISOString(),
-      created_at: new Date().toISOString()
-    });
-    if (insertError) throw insertError;
-
-    const smsResult = await sendFast2SMS(phone, otp, user.name || 'User');
+    const otp = smsTestMode ? String(crypto.randomInt(100000, 1000000)) : '';
+    const smsResult = await requestMobileOtp(phone, 'password-reset', otp);
     if (!smsResult.sent && smsResult.reason !== 'test_mode_skip') {
-      const { error: cleanupError } = await supabase
-        .from('password_resets')
-        .delete()
-        .ilike('email', user.email);
-      if (cleanupError) throw cleanupError;
-      console.error(`Password-reset SMS delivery failed: ${smsResult.reason}`);
+      console.error(`Password-reset OTP delivery failed: ${smsResult.reason}`);
       return res.status(502).json({ success: false, message: 'Could not send verification code. Please try again later.' });
     }
 
+    const { error: insertError } = await supabase.from('password_resets').upsert({
+      email: user.email,
+      otp: smsResult.reason === 'test_mode_skip' ? hashOtp(otp) : smsResult.otpId,
+      expires_at: smsResult.expiresAt,
+      created_at: new Date().toISOString()
+    }, { onConflict: 'email' });
+    if (insertError) throw insertError;
+
     const response = { success: true, message: 'If an account exists, a verification code will be sent.' };
     if (smsResult.reason === 'test_mode_skip' && smsTestMode) {
-      response.otp = smsResult.otp;
+      response.otp = otp;
       response.devNote = 'SMS skipped (test mode). OTP shown for testing.';
     }
     response.phone = phone.slice(-4).padStart(phone.length, '*');
@@ -1313,7 +1275,14 @@ app.post('/api/auth/verify-otp', otpVerifyRateLimit, otpTargetVerifyRateLimit, a
       if (deleteError) throw deleteError;
       return res.status(400).json({ success: false, message: 'Verification code expired. Request a new one.' });
     }
-    if (!matchesOtp(resetData.otp, otp)) {
+    const otpVerification = await verifyStoredOtp(resetData.otp, otp);
+    if (otpVerification.unavailable) {
+      return res.status(502).json({ success: false, message: 'Mobile verification is temporarily unavailable' });
+    }
+    if (otpVerification.rateLimited) {
+      return res.status(429).json({ success: false, message: 'Too many verification attempts. Request a new code.' });
+    }
+    if (!otpVerification.verified) {
       return res.status(400).json({ success: false, message: 'Invalid verification code' });
     }
 
@@ -2338,36 +2307,29 @@ app.post('/api/orders/send-otp', requireAuth, otpRequestRateLimit, otpTargetRequ
       .select('id, email, name, phone').eq('id', userId).single();
     if (!user) return res.status(404).json({ success: false, message: 'User not found' });
 
-    const otp = String(crypto.randomInt(100000, 1000000));
-    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+    if (!user.phone) return res.status(400).json({ success: false, message: 'No phone on account' });
+    const otp = smsTestMode ? String(crypto.randomInt(100000, 1000000)) : '';
+    const smsResult = await requestMobileOtp(user.phone, 'order-confirmation', otp);
+    if (!smsResult.sent && smsResult.reason !== 'test_mode_skip') {
+      return res.status(502).json({ success: false, message: 'Could not send order verification code. Please try again later.' });
+    }
 
-    await supabase.from('order_otps').delete().eq('user_id', userId);
-    const { error: insertError } = await supabase.from('order_otps').insert({
+    const { error: insertError } = await supabase.from('order_otps').upsert({
       user_id: userId, email: user.email, phone: user.phone,
-      otp: hashOtp(otp), expires_at: expiresAt.toISOString(), created_at: new Date().toISOString()
-    });
+      otp: smsResult.reason === 'test_mode_skip' ? hashOtp(otp) : smsResult.otpId,
+      expires_at: smsResult.expiresAt,
+      created_at: new Date().toISOString()
+    }, { onConflict: 'user_id' });
 
     if (insertError) return res.status(500).json({ success: false, message: 'Failed to generate' });
 
-    setImmediate(async () => {
-      if (user.phone) {
-        const smsResult = await sendFast2SMS(user.phone, otp, user.name);
-        if (!smsResult.sent) {
-          console.error(`Order SMS delivery failed: ${smsResult.reason}`);
-        }
-      }
-    });
-
     const response = {
       success: true, message: 'OTP sent to your mobile',
-      phone: user.phone, expiresAt
+      phone: user.phone, expiresAt: smsResult.expiresAt
     };
     if (smsTestMode && user.phone) {
-      const nPhone = String(user.phone).replace(/\D/g, '').slice(-10);
-      if (!smsTestNumbers.includes(nPhone)) {
-        response.otp = otp;
-        response.devNote = 'SMS skipped (test mode). OTP shown for testing.';
-      }
+      response.otp = otp;
+      response.devNote = 'SMS skipped (test mode). OTP shown for testing.';
     }
     res.json(response);
   } catch (error) {
@@ -2390,7 +2352,14 @@ app.post('/api/orders/verify-otp', requireAuth, otpVerifyRateLimit, otpTargetVer
       await supabase.from('order_otps').delete().eq('user_id', userId);
       return res.status(400).json({ success: false, message: 'OTP expired' });
     }
-    if (!matchesOtp(otpData.otp, String(otp).trim())) {
+    const otpVerification = await verifyStoredOtp(otpData.otp, String(otp).trim());
+    if (otpVerification.unavailable) {
+      return res.status(502).json({ success: false, message: 'Mobile verification is temporarily unavailable' });
+    }
+    if (otpVerification.rateLimited) {
+      return res.status(429).json({ success: false, message: 'Too many verification attempts. Request a new code.' });
+    }
+    if (!otpVerification.verified) {
       return res.status(400).json({ success: false, message: 'Invalid OTP' });
     }
 
@@ -3455,42 +3424,35 @@ app.post('/api/returns/send-otp', requireAuth, otpRequestRateLimit, otpTargetReq
       return res.status(400).json({ success: false, message: '7-day return window has expired' });
     }
 
-    const otp = String(crypto.randomInt(100000, 1000000));
-    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+    const otp = smsTestMode ? String(crypto.randomInt(100000, 1000000)) : '';
+    const smsResult = await requestMobileOtp(user.phone, 'order-return', otp);
+    if (!smsResult.sent && smsResult.reason !== 'test_mode_skip') {
+      console.error(`Return OTP delivery failed: ${smsResult.reason}`);
+      return res.status(502).json({ success: false, message: 'Could not send return verification code. Please try again later.' });
+    }
 
-    await supabase.from('return_otps').delete().eq('user_id', req.userId);
-    const { error: insertError } = await supabase.from('return_otps').insert({
+    const { error: insertError } = await supabase.from('return_otps').upsert({
       user_id: req.userId,
       order_id: orderId,
-      otp: hashOtp(otp),
-      expires_at: expiresAt.toISOString(),
+      otp: smsResult.reason === 'test_mode_skip' ? hashOtp(otp) : smsResult.otpId,
+      expires_at: smsResult.expiresAt,
       created_at: new Date().toISOString()
-    });
+    }, { onConflict: 'user_id' });
 
     if (insertError) {
       console.error('Return OTP insert error:', insertError);
       return res.status(500).json({ success: false, message: 'Failed to generate OTP' });
     }
 
-    setImmediate(async () => {
-      const smsResult = await sendFast2SMS(user.phone, otp, user.name);
-      if (!smsResult.sent) {
-        console.error(`Return SMS delivery failed: ${smsResult.reason}`);
-      }
-    });
-
     const response = {
       success: true,
       message: 'OTP sent to your registered mobile',
       phone: user.phone,
-      expiresAt
+      expiresAt: smsResult.expiresAt
     };
     if (smsTestMode) {
-      const nPhone = String(user.phone).replace(/\D/g, '').slice(-10);
-      if (!smsTestNumbers.includes(nPhone)) {
-        response.otp = otp;
-        response.devNote = 'SMS skipped (test mode). OTP shown for testing.';
-      }
+      response.otp = otp;
+      response.devNote = 'SMS skipped (test mode). OTP shown for testing.';
     }
     res.json(response);
   } catch (error) {
@@ -3522,7 +3484,14 @@ app.post('/api/returns/verify-otp', requireAuth, otpVerifyRateLimit, otpTargetVe
       await supabase.from('return_otps').delete().eq('user_id', req.userId);
       return res.status(400).json({ success: false, message: 'OTP expired' });
     }
-    if (!matchesOtp(otpData.otp, String(otp).trim())) {
+    const otpVerification = await verifyStoredOtp(otpData.otp, String(otp).trim());
+    if (otpVerification.unavailable) {
+      return res.status(502).json({ success: false, message: 'Mobile verification is temporarily unavailable' });
+    }
+    if (otpVerification.rateLimited) {
+      return res.status(429).json({ success: false, message: 'Too many verification attempts. Request a new code.' });
+    }
+    if (!otpVerification.verified) {
       return res.status(400).json({ success: false, message: 'Invalid OTP' });
     }
 
@@ -3989,7 +3958,7 @@ ensureBootstrapAdmin().then(() => {
     console.log(`🚀 VELQRA Server running on port ${port}`);
     console.log(`📍 Health: http://localhost:${port}/health`);
     console.log(`📁 Uploads: ${uploadsDir}`);
-    console.log(`📱 SMS: ${fast2smsApiKey ? (smsTestMode ? '🧪 Test Mode' : 'Live') : 'Not configured'}`);
+    console.log(`📱 OTPFlow: ${otpFlowApiKey ? 'Live' : (smsTestMode ? '🧪 Test Mode' : 'Not configured')}`);
     console.log(`📧 Email: ❌ DISABLED`);
   });
 }).catch(error => {

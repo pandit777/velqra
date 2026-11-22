@@ -66,6 +66,82 @@ const getPayUPaymentUrl = (value) => {
   }
   return paymentUrl.href;
 };
+const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, character => ({
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;'
+})[character]);
+const isVerifiedOnlineOrder = (order) =>
+  order?.paymentMethod === 'online' &&
+  Array.isArray(order.statusHistory) &&
+  order.statusHistory.some(entry =>
+    entry?.status === 'Payment Verified' && entry?.updatedBy === 'PayU'
+  );
+const getShippingLabelHtml = (order) => {
+  const delivery = order.delivery || {};
+  const addressLines = [
+    delivery.address,
+    delivery.landmark,
+    [delivery.city, delivery.state].filter(Boolean).join(', '),
+    delivery.pincode
+  ].filter(Boolean);
+  const items = (order.items || []).map(item =>
+    `<li><span>${escapeHtml(item.name || 'Product')}</span><strong>×${escapeHtml(item.qty || 1)}</strong></li>`
+  ).join('');
+
+  return `<!doctype html>
+    <html lang="en">
+      <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>VELQRA shipping label</title>
+        <style>
+          @page { size: 4in 6in; margin: 0.18in; }
+          * { box-sizing: border-box; }
+          body { margin: 0; color: #17211d; font: 14px Arial, sans-serif; }
+          .label { min-height: 5.64in; border: 1px solid #263d32; padding: 14px; }
+          header { display: flex; align-items: center; gap: 12px; padding-bottom: 10px; border-bottom: 2px solid #173b32; }
+          .logo { width: 58px; height: 52px; object-fit: contain; }
+          .brand { color: #173b32; font-size: 19px; font-weight: 800; letter-spacing: 2px; }
+          .brand small { display: block; margin-top: 3px; color: #58665f; font-size: 9px; letter-spacing: 1px; }
+          .section { margin-top: 15px; }
+          .eyebrow { color: #53645b; font-size: 9px; font-weight: 700; letter-spacing: 1.2px; text-transform: uppercase; }
+          .name { margin: 5px 0; font-size: 21px; font-weight: 800; overflow-wrap: anywhere; }
+          .phone { font-size: 18px; font-weight: 700; }
+          .address { margin-top: 5px; font-size: 15px; line-height: 1.45; overflow-wrap: anywhere; }
+          .order { display: flex; justify-content: space-between; gap: 8px; border-top: 1px dashed #829087; border-bottom: 1px dashed #829087; margin-top: 14px; padding: 9px 0; font-size: 10px; }
+          ul { margin: 9px 0 0; padding: 0; list-style: none; }
+          li { display: flex; justify-content: space-between; gap: 10px; padding: 4px 0; font-size: 11px; }
+          li span { overflow-wrap: anywhere; }
+          .paid { margin-top: 8px; color: #166534; font-size: 10px; font-weight: 700; text-transform: uppercase; }
+          @media screen { body { width: 4in; padding: 12px; background: #e5e7eb; } .label { background: white; } }
+        </style>
+      </head>
+      <body>
+        <main class="label">
+          <header>
+            <img class="logo" src="${escapeHtml(new URL(velqraLogo, window.location.href).href)}" alt="VELQRA logo">
+            <div class="brand">VELQRA<small>DELIVERY LABEL</small></div>
+          </header>
+          <section class="section">
+            <div class="eyebrow">Ship to</div>
+            <div class="name">${escapeHtml(delivery.fullName || 'Customer')}</div>
+            <div class="phone">${escapeHtml(delivery.phone || '')}</div>
+            <div class="address">${addressLines.map(escapeHtml).join('<br>')}</div>
+            ${delivery.alternatePhone ? `<div class="address">Alternate: ${escapeHtml(delivery.alternatePhone)}</div>` : ''}
+          </section>
+          <div class="order">
+            <span>ORDER #${escapeHtml(String(order._id || order.id || '').slice(-8).toUpperCase())}</span>
+            <span>ONLINE · PAID</span>
+          </div>
+          <ul>${items}</ul>
+          <div class="paid">Payment verified by PayU</div>
+        </main>
+      </body>
+    </html>`;
+};
 const requireLoginResponse = (data) => {
   if (!data || typeof data !== 'object' || data.success !== true ||
       typeof data.token !== 'string' || !data.token ||
@@ -710,7 +786,7 @@ const ReturnRequestModal = ({ isOpen, onClose, order, onSuccess }) => {
     setOtp('');
     setDevOtp('');
     setReturnToken('');
-    setTransactionId('');
+    setTransactionId(order?.paymentMethod === 'online' ? order?.referenceId || '' : '');
     setError('');
     setSelectedItems({});
     setReason('');
@@ -2900,7 +2976,7 @@ const OrdersPage = ({ onLoginRequest }) => {
                     )}
                     {canRequestReturn(order) && (
                       <button
-                        onClick={() => handleReturnRequest(order)}
+                        onClick={() => openReturnModal(order)}
                         className="bg-emerald-50 text-emerald-700 px-4 py-2 rounded-xl text-sm font-bold hover:bg-emerald-100 transition whitespace-nowrap"
                       >
                         {t('Request Return')}
@@ -4732,6 +4808,37 @@ export default function App() {
     }
   };
 
+  const handlePrintShippingLabel = async (order) => {
+    const printWindow = window.open('', '_blank', 'width=640,height=900');
+    if (!printWindow) {
+      showToast('Allow pop-ups to print the shipping label.', 'error');
+      return;
+    }
+
+    try {
+      printWindow.opener = null;
+      printWindow.document.open();
+      printWindow.document.write(getShippingLabelHtml(order));
+      printWindow.document.close();
+
+      const logo = printWindow.document.querySelector('.logo');
+      if (!logo.complete) {
+        await new Promise((resolve, reject) => {
+          logo.addEventListener('load', resolve, { once: true });
+          logo.addEventListener('error', reject, { once: true });
+        });
+      }
+      if (!logo.naturalWidth) throw new Error('VELQRA logo could not be loaded');
+
+      printWindow.onafterprint = () => printWindow.close();
+      printWindow.focus();
+      printWindow.print();
+    } catch (error) {
+      printWindow.close();
+      showToast(error.message || 'Could not prepare the shipping label.', 'error');
+    }
+  };
+
   const handleReturnStatusChange = async (returnId, status) => {
     if (status === 'Refunded' && !window.confirm(
       'Mark refunded only after the actual refund is confirmed by the payment provider/bank. Continue?'
@@ -6211,6 +6318,15 @@ export default function App() {
                                   </td>
                                   <td className="py-3 px-4">
                                     <div className="flex flex-col gap-1">
+                                      {isVerifiedOnlineOrder(order) && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handlePrintShippingLabel(order)}
+                                          className="rounded-lg bg-[#173b32] px-2 py-1 text-[10px] font-bold text-white"
+                                        >
+                                          Print shipping label
+                                        </button>
+                                      )}
                                       {order.paymentMethod === 'online' &&
                                         order.status === 'Payment Verification Pending' && order.referenceId && (
                                           <button

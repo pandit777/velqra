@@ -28,7 +28,7 @@ services:
         value: https://atelimarket.shop/api/payment/payu/callback
       - key: PAYU_FAILURE_URL
         value: https://atelimarket.shop/api/payment/payu/callback
-      - key: FAST2SMS_API_KEY
+      - key: OTPFLOW_KEY
         sync: false
       - key: RESEND_API_KEY
         sync: false
@@ -36,8 +36,6 @@ services:
         value: noreply@atelimarket.shop
       - key: SMS_TEST_MODE
         value: "false"
-      - key: SMS_TEST_NUMBERS
-        value: ""
       - key: PAYU_MERCHANT_KEY
         sync: false
       - key: PAYU_SALT
