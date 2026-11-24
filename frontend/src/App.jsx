@@ -3809,7 +3809,7 @@ export default function App() {
 
     const observeRevealElement = element => {
       if (!(element instanceof HTMLElement) || !element.matches('[data-reveal]') ||
-          element.classList.contains('reveal-ready') || element.classList.contains('is-visible')) return;
+          element.classList.contains('is-visible')) return;
       element.classList.add('reveal-ready');
       const bounds = element.getBoundingClientRect();
       if (bounds.top < window.innerHeight && bounds.bottom > 0) {
