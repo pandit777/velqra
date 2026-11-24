@@ -1451,22 +1451,33 @@ app.post('/api/auth/reset-password', otpVerifyRateLimit, otpTargetVerifyRateLimi
 // =============================================
 // PRODUCTS
 // =============================================
-app.get('/api/sitemap-products.xml', async (req, res) => {
+app.get('/api/sitemap.xml', async (req, res) => {
+  const staticPages = [
+    { path: '/', changefreq: 'daily', priority: '1.0' },
+    { path: '/about', changefreq: 'monthly', priority: '0.7' },
+    { path: '/contact-policy', changefreq: 'monthly', priority: '0.8' },
+    { path: '/privacy-policy', changefreq: 'yearly', priority: '0.4' },
+    { path: '/terms-policy', changefreq: 'yearly', priority: '0.4' },
+    { path: '/return-refund-policy', changefreq: 'monthly', priority: '0.5' },
+    { path: '/shipping-policy', changefreq: 'monthly', priority: '0.5' }
+  ];
   const products = [];
   const pageSize = 1000;
+  const maxProductCount = 50000 - staticPages.length;
 
   try {
-    for (let offset = 0; offset < 50000; offset += pageSize) {
+    for (let offset = 0; offset < maxProductCount; offset += pageSize) {
+      const lastIndex = Math.min(offset + pageSize - 1, maxProductCount - 1);
       const { data, error } = await supabase
         .from('products')
         .select('id, updated_at, created_at')
         .eq('is_active', true)
         .order('id', { ascending: true })
-        .range(offset, offset + pageSize - 1);
+        .range(offset, lastIndex);
       if (error) throw error;
 
       products.push(...(data || []));
-      if (!data || data.length < pageSize) break;
+      if (!data || data.length < lastIndex - offset + 1) break;
     }
 
     const xmlEscape = value => String(value).replace(/[&<>"']/g, character => ({
@@ -1476,6 +1487,10 @@ app.get('/api/sitemap-products.xml', async (req, res) => {
       '"': '&quot;',
       "'": '&apos;'
     })[character]);
+    const pageUrls = staticPages.map(page =>
+      `<url><loc>${xmlEscape(`https://velqra.co${page.path}`)}</loc>` +
+      `<changefreq>${page.changefreq}</changefreq><priority>${page.priority}</priority></url>`
+    ).join('');
     const productUrls = products.map(product => {
       const productUrl = `https://velqra.co/product/${encodeURIComponent(product.id)}`;
       const updatedAt = product.updated_at || product.created_at;
@@ -1490,10 +1505,10 @@ app.get('/api/sitemap-products.xml', async (req, res) => {
       .status(200)
       .type('application/xml')
       .set('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400')
-      .send(`<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${productUrls}</urlset>`);
+      .send(`<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${pageUrls}${productUrls}</urlset>`);
   } catch (error) {
-    console.error('Product sitemap error:', error);
-    res.status(503).type('text/plain').send('Product sitemap is temporarily unavailable');
+    console.error('Sitemap error:', error);
+    res.status(503).type('text/plain').send('Sitemap is temporarily unavailable');
   }
 });
 

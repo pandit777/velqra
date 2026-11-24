@@ -60,10 +60,10 @@ const sendJson = (res, status, body) => {
   res.end(JSON.stringify(body));
 };
 
-const proxyRequest = (req, res) => {
+const proxyRequest = (req, res, targetRequestUrl = req.url) => {
   let upstreamUrl;
   try {
-    upstreamUrl = new URL(req.url, backend);
+    upstreamUrl = new URL(targetRequestUrl, backend);
   } catch {
     return sendJson(res, 400, { success: false, message: 'Invalid request URL' });
   }
@@ -176,6 +176,12 @@ const server = http.createServer((req, res) => {
   const pathname = (req.url || '').split('?')[0];
   if (pathname === '/health') {
     return sendJson(res, 200, { status: 'OK' });
+  }
+  if (pathname === '/sitemap.xml') {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      return sendJson(res, 404, { success: false, message: 'Route not found' });
+    }
+    return proxyRequest(req, res, '/api/sitemap.xml');
   }
   if (pathname === '/api' || pathname.startsWith('/api/') ||
       pathname === '/uploads' || pathname.startsWith('/uploads/')) {

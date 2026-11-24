@@ -13,6 +13,5 @@ Disallow: /orders/
 
 Allow: /product/
 Allow: /orders/track/
-Allow: /api/sitemap-products.xml
 
 Sitemap: https://velqra.co/sitemap.xml

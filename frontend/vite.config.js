@@ -8,6 +8,11 @@ export default defineConfig({
     host: '0.0.0.0',
     port: 10000,
     proxy: {
+      '/sitemap.xml': {
+        target: 'http://localhost:5000',
+        changeOrigin: true,
+        rewrite: () => '/api/sitemap.xml'
+      },
       '/api': {
         target: 'http://localhost:5000',
         changeOrigin: true
