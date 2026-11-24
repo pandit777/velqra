@@ -1,5 +1,4 @@
 # VELQRA Robots.txt
-# Optimized for VELQRA search ranking
 
 User-agent: *
 Allow: /
@@ -12,16 +11,8 @@ Disallow: /forgot-password
 Disallow: /account
 Disallow: /orders/
 
-# Allow crawling of product pages
 Allow: /product/
-Allow: /orders/
 Allow: /orders/track/
+Allow: /api/sitemap-products.xml
 
-# Sitemap location
-Sitemap: https://atelimarket.shop/sitemap.xml
-
-# Crawl delay
-Crawl-delay: 1
-
-# Host
-Host: https://atelimarket.shop
+Sitemap: https://velqra.co/sitemap.xml

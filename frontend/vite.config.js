@@ -18,8 +18,8 @@ export default defineConfig({
       }
     },
     allowedHosts: [
-      'atelimarket.shop',
-      'www.atelimarket.shop',
+      'velqra.co',
+      'www.velqra.co',
       'atelimarket-frontend-xzjb.onrender.com',
       '.onrender.com',
       'localhost'
@@ -30,8 +30,8 @@ export default defineConfig({
     host: '0.0.0.0',
     port: 10000,
     allowedHosts: [
-      'atelimarket.shop',
-      'www.atelimarket.shop',
+      'velqra.co',
+      'www.velqra.co',
       'atelimarket-frontend-xzjb.onrender.com',
       '.onrender.com',
       'localhost'
@@ -47,6 +47,9 @@ export default defineConfig({
       output: {
         manualChunks(id) {
           const modulePath = id.replace(/\\/g, '/');
+          if (modulePath.includes('/node_modules/country-state-city/')) {
+            return 'location-data';
+          }
           if (modulePath.includes('/node_modules/react/') ||
               modulePath.includes('/node_modules/react-dom/') ||
               modulePath.includes('/node_modules/react-router')) {

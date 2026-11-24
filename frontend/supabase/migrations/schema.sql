@@ -213,6 +213,12 @@ create table if not exists public.return_requests (
   bank_details_snapshot jsonb not null default '{}'::jsonb,
   payment_transaction_id text,
   refund_amount numeric(12, 2) not null default 0 check (refund_amount >= 0),
+  refund_request_token text,
+  refund_request_id text,
+  refund_mihpayid text,
+  refund_provider_status text,
+  refund_provider_message text,
+  refund_completed_at timestamptz,
   status text not null default 'Pending',
   status_history jsonb not null default '[]'::jsonb,
   admin_note text,
@@ -221,7 +227,17 @@ create table if not exists public.return_requests (
 );
 
 alter table public.return_requests
-  add column if not exists payment_transaction_id text;
+  add column if not exists payment_transaction_id text,
+  add column if not exists refund_request_token text,
+  add column if not exists refund_request_id text,
+  add column if not exists refund_mihpayid text,
+  add column if not exists refund_provider_status text,
+  add column if not exists refund_provider_message text,
+  add column if not exists refund_completed_at timestamptz;
+
+create unique index if not exists return_requests_refund_request_token_unique
+  on public.return_requests (refund_request_token)
+  where refund_request_token is not null;
 
 create index if not exists return_requests_user_created_at_idx
   on public.return_requests (user_id, created_at desc);

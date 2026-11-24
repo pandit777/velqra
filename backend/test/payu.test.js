@@ -1,7 +1,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
-const { createPayuRequestHash, createPayuResponseHash } = require('../utils/payu');
+const {
+  createPayuCommandHash,
+  createPayuRefundForm,
+  createPayuRequestHash,
+  createPayuResponseHash
+} = require('../utils/payu');
 
 const sha512 = value => crypto.createHash('sha512').update(value).digest('hex');
 
@@ -13,6 +18,50 @@ const transaction = {
   firstname: 'Ada',
   email: 'ada@example.com'
 };
+
+test('creates PayU general API hashes from key, command, transaction ID, and salt', () => {
+  assert.equal(
+    createPayuCommandHash({
+      key: 'test-key',
+      command: 'cancel_refund_transaction',
+      var1: 'PAYU123',
+      salt: 'test-salt'
+    }),
+    sha512('test-key|cancel_refund_transaction|PAYU123|test-salt')
+  );
+});
+
+test('builds a PayU refund request with the verified PayU ID and a unique refund token', () => {
+  const form = createPayuRefundForm({
+    key: 'test-key',
+    salt: 'test-salt',
+    payuId: 'PAYU123',
+    token: 'return-token-123',
+    amount: 125.5,
+    callbackUrl: 'https://api.example.com/api/payment/payu/refund-callback'
+  });
+
+  assert.equal(form.get('command'), 'cancel_refund_transaction');
+  assert.equal(form.get('var1'), 'PAYU123');
+  assert.equal(form.get('var2'), 'return-token-123');
+  assert.equal(form.get('var3'), '125.50');
+  assert.equal(form.get('var5'), 'https://api.example.com/api/payment/payu/refund-callback');
+  assert.equal(form.get('hash'), sha512('test-key|cancel_refund_transaction|PAYU123|test-salt'));
+});
+
+test('rejects invalid PayU refund tokens and amounts', () => {
+  const valid = {
+    key: 'test-key',
+    salt: 'test-salt',
+    payuId: 'PAYU123',
+    token: 'return-token-123',
+    amount: 125.5,
+    callbackUrl: 'https://api.example.com/api/payment/payu/refund-callback'
+  };
+
+  assert.throws(() => createPayuRefundForm({ ...valid, token: 'x'.repeat(24) }));
+  assert.throws(() => createPayuRefundForm({ ...valid, amount: 0 }));
+});
 
 test('creates the PayU request hash with all empty UDF separators', () => {
   const hash = createPayuRequestHash({ ...transaction, salt: 'test-salt' });

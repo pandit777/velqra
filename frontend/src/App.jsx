@@ -16,6 +16,7 @@ import {
 } from './i18n/localization';
 import LocaleControls from './i18n/LocaleControls';
 import { isSupabaseConfigured, supabase } from './lib/supabase';
+import { SITE_ORIGIN, updatePageSeo } from './lib/seo';
 import ProductReviewsModal, { getDemoReviewSummary, ReviewStars } from './components/ProductReviewsModal';
 import velqraLogo from './assets/velqra-logo.png';
 
@@ -26,7 +27,7 @@ const API_URL = API_BASE;
 const AUTH_URL = `${API_URL}/auth`;
 const COUNTRIES = Country.getAllCountries().sort((left, right) => left.name.localeCompare(right.name));
 const DEFAULT_COUNTRY = COUNTRIES.find(country => country.isoCode === 'IN') || COUNTRIES[0];
-const PRODUCTS_CACHE_KEY = 'velqra_products_cache';
+const PRODUCTS_CACHE_KEY = 'velqra_products_cache_v2';
 const EXCHANGE_RATES_CACHE_KEY = 'velqra_exchange_rates';
 const ADMIN_SETUP_CACHE_KEY = 'velqra_admin_setup_complete';
 const EXCHANGE_RATE_API_URL = 'https://api.frankfurter.dev/v2/rates';
@@ -1806,6 +1807,37 @@ const OrderOTPModal = ({ isOpen, onClose, onVerified, phone, isGuest }) => {
 // =============================================
 // ABOUT PAGE
 // =============================================
+const STATIC_PAGE_SEO = {
+  '/': {
+    title: 'VELQRA® Official Website | Botanical Skincare & Beauty',
+    description: 'Shop VELQRA botanical skincare and beauty products online. Explore product details, secure checkout, delivery support and customer policies.'
+  },
+  '/about': {
+    title: 'About VELQRA | Botanical Skincare Brand',
+    description: 'Learn about VELQRA, our approach to everyday skincare, product information and customer support.'
+  },
+  '/privacy-policy': {
+    title: 'Privacy Policy | VELQRA',
+    description: 'Read how VELQRA uses and protects account, contact, order and delivery information.'
+  },
+  '/terms-policy': {
+    title: 'Terms & Conditions | VELQRA',
+    description: 'Review the terms and conditions for shopping, payments and orders on the VELQRA website.'
+  },
+  '/return-refund-policy': {
+    title: 'Return & Refund Policy | VELQRA',
+    description: 'Find VELQRA return eligibility, request steps, refund timelines and support details.'
+  },
+  '/shipping-policy': {
+    title: 'Shipping & Delivery Policy | VELQRA',
+    description: 'See VELQRA delivery coverage, shipping timelines, charges and order tracking information.'
+  },
+  '/contact-policy': {
+    title: 'Contact VELQRA | Customer Support',
+    description: 'Contact VELQRA for order, payment and delivery support by email or phone, or find our location in Haryana, India.'
+  }
+};
+
 const POLICY_CONTENT = {
   privacy: {
     title: 'Privacy Policy',
@@ -2178,6 +2210,77 @@ const ProductDetailPage = ({ addToCart, openCheckout, onOpenReviews, onReviewSum
     };
     fetchProductDetails();
   }, [id]);
+
+  useEffect(() => {
+    const canonicalPath = `/product/${encodeURIComponent(id)}`;
+    const isCurrentProduct = product &&
+      String(product._id || product.id) === id;
+
+    if (!isCurrentProduct) {
+      updatePageSeo({
+        title: 'VELQRA Products | Botanical Skincare',
+        description: 'Explore botanical skincare and beauty products from VELQRA.',
+        canonicalPath,
+        robots: error ? 'noindex, follow' : 'index, follow'
+      });
+      return;
+    }
+
+    const fullDescription = String(product.description || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 1000) ||
+      `Explore ${product.name} from VELQRA. View product details, price and delivery options on the official VELQRA website.`;
+    const description = fullDescription.slice(0, 160);
+    const productImages = [
+      ...(Array.isArray(product.images) ? product.images : []),
+      product.image,
+      product.imageUrl || product.image_url
+    ].filter(Boolean).map(image => {
+      try {
+        const imageUrl = new URL(image, SITE_ORIGIN);
+        return ['http:', 'https:'].includes(imageUrl.protocol) ? imageUrl.href : null;
+      } catch {
+        return null;
+      }
+    }).filter(Boolean);
+    const productUrl = new URL(canonicalPath, SITE_ORIGIN).href;
+    const price = Number(product.price);
+    const structuredData = {
+      '@context': 'https://schema.org',
+      '@type': 'Product',
+      name: product.name,
+      description: fullDescription,
+      image: productImages,
+      sku: String(product._id || product.id),
+      brand: {
+        '@type': 'Brand',
+        name: product.brand || 'VELQRA'
+      },
+      category: product.category || 'Skincare',
+      ...(Number.isFinite(price) && price > 0 ? {
+        offers: {
+          '@type': 'Offer',
+          url: productUrl,
+          priceCurrency: 'INR',
+          price,
+          availability: Number(product.stock ?? 10) > 0
+            ? 'https://schema.org/InStock'
+            : 'https://schema.org/OutOfStock'
+        }
+      } : {})
+    };
+
+    updatePageSeo({
+      title: `${product.name} | VELQRA Official Store`,
+      description,
+      canonicalPath,
+      image: productImages[0] || '/velqra-logo.png',
+      imageAlt: `${product.name} by VELQRA`,
+      type: 'product',
+      structuredData
+    });
+  }, [id, product, error]);
 
   const handleAddToCart = async (options = {}) => {
     if (!product || addingToCart) return false;
@@ -3477,6 +3580,36 @@ const RoutineFinder = ({ products, t, formatCurrency, animationCycle = 0 }) => {
 export default function App() {
   const navigate = useNavigate();
   const location = useLocation();
+
+  useEffect(() => {
+    if (location.pathname.startsWith('/product/')) return;
+
+    const page = STATIC_PAGE_SEO[location.pathname];
+    const title = page?.title || 'Page not found | VELQRA';
+    const description = page?.description ||
+      'Visit the official VELQRA website for botanical skincare, product information and customer support.';
+    const pageUrl = new URL(location.pathname, SITE_ORIGIN).href;
+
+    updatePageSeo({
+      title,
+      description,
+      canonicalPath: location.pathname || '/',
+      robots: page ? 'index, follow' : 'noindex, follow',
+      structuredData: page ? {
+        '@context': 'https://schema.org',
+        '@type': 'WebPage',
+        name: title,
+        description,
+        url: pageUrl,
+        isPartOf: {
+          '@type': 'WebSite',
+          name: 'VELQRA',
+          url: `${SITE_ORIGIN}/`
+        }
+      } : undefined
+    });
+  }, [location.pathname]);
+
   const [language, setLanguage] = useState(() => {
     const stored = localStorage.getItem('velqra_language');
     return LANGUAGE_OPTIONS.some(option => option.value === stored) ? stored : 'en';
@@ -4521,14 +4654,41 @@ export default function App() {
       let productsData = null;
       let lastError = null;
       for (let attempt = 0; attempt < 4; attempt += 1) {
-        const { data, error } = await supabase.from('products').select('*');
-        if (!error) {
-          productsData = (data || []).map(normalizeProduct);
+        try {
+          const pageSize = 500;
+          const loadedProducts = [];
+          let expectedCount = null;
+          let offset = 0;
+
+          while (expectedCount === null || offset < expectedCount) {
+            const { data, error, count } = await supabase
+              .from('products')
+              .select('*', { count: 'exact' })
+              .order('id', { ascending: true })
+              .range(offset, offset + pageSize - 1);
+            if (error) throw error;
+
+            const page = data || [];
+            if (expectedCount === null) expectedCount = count;
+            loadedProducts.push(...page.map(normalizeProduct));
+            offset += page.length;
+
+            if (page.length === 0) {
+              if (expectedCount !== null && offset < expectedCount) {
+                throw new Error('Product list was incomplete. Please try loading it again.');
+              }
+              break;
+            }
+            if (expectedCount === null && page.length < pageSize) break;
+          }
+
+          productsData = loadedProducts;
           break;
-        }
-        lastError = error;
-        if (attempt < 3) {
-          await new Promise(resolve => window.setTimeout(resolve, 500 * (2 ** attempt)));
+        } catch (error) {
+          lastError = error;
+          if (attempt < 3) {
+            await new Promise(resolve => window.setTimeout(resolve, 500 * (2 ** attempt)));
+          }
         }
       }
       if (!productsData) throw lastError || new Error('Could not load products.');
@@ -5114,9 +5274,19 @@ export default function App() {
   };
 
   const handleReturnStatusChange = async (returnId, status) => {
-    if (status === 'Refunded' && !window.confirm(
-      'Mark refunded only after the actual refund is confirmed by the payment provider/bank. Continue?'
-    )) return;
+    if (status === 'Refunded') {
+      const returnRequest = returnRequests.find(item => item.id === returnId);
+      const refundAlreadyTracked = Boolean(
+        returnRequest?.refundRequestId ||
+        (returnRequest?.refundProviderStatus && returnRequest.refundProviderStatus !== 'failure')
+      );
+      const confirmation = returnRequest?.transactionId
+        ? refundAlreadyTracked
+          ? 'A PayU refund is already being tracked. Check its current status without submitting a duplicate request?'
+          : 'This will submit a refund to PayU. The return will stay Refund Initiated until PayU confirms completion. Continue?'
+        : 'This is a COD return. No automatic PayU refund will be sent; confirm that you have refunded the customer manually. Continue?';
+      if (!window.confirm(confirmation)) return;
+    }
 
     const token = sessionStorage.getItem('velqra_user_token');
     setUpdatingReturnId(returnId);
@@ -5131,9 +5301,37 @@ export default function App() {
         returnRequest.id === returnId ? data.returnRequest : returnRequest
       ));
       fetchOrders();
-      showToast(`Return status updated: ${status}`, 'success');
+      showToast(
+        data.message || `Return status updated: ${status}`,
+        data.returnRequest?.refundProviderStatus === 'failure' ? 'error' : 'success'
+      );
     } catch (error) {
       showToast(error.response?.data?.message || error.message || 'Could not update return status', 'error');
+    } finally {
+      setUpdatingReturnId(null);
+    }
+  };
+
+  const handleCheckReturnRefund = async (returnId) => {
+    const token = sessionStorage.getItem('velqra_user_token');
+    setUpdatingReturnId(returnId);
+    try {
+      const { data } = await axios.post(
+        `${API_URL}/admin/returns/${returnId}/check-refund`,
+        {},
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (!data.success) throw new Error(data.message || 'Could not check PayU refund status');
+      setReturnRequests(prev => prev.map(returnRequest =>
+        returnRequest.id === returnId ? data.returnRequest : returnRequest
+      ));
+      fetchOrders();
+      showToast(
+        data.message || 'PayU refund status checked',
+        data.returnRequest?.refundProviderStatus === 'failure' ? 'error' : 'success'
+      );
+    } catch (error) {
+      showToast(error.response?.data?.message || error.message || 'Could not check PayU refund status', 'error');
     } finally {
       setUpdatingReturnId(null);
     }
@@ -6685,18 +6883,50 @@ export default function App() {
                                   {returnRequest.transactionId || 'COD return'}
                                 </td>
                                 <td className="px-4 py-3 font-bold text-[#0B3C5D]">₹{returnRequest.refundAmount}</td>
-                                <td className="px-4 py-3">{returnRequest.status}</td>
                                 <td className="px-4 py-3">
-                                  <select
-                                    value={returnRequest.status}
-                                    onChange={(e) => handleReturnStatusChange(returnRequest.id, e.target.value)}
-                                    disabled={updatingReturnId === returnRequest.id}
-                                    className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[10px] font-bold disabled:opacity-50"
-                                  >
-                                    {['Pending', 'Approved', 'Pickup Scheduled', 'Item Received', 'Refund Initiated', 'Refunded', 'Rejected', 'Cancelled'].map(status => (
-                                      <option key={status} value={status}>{status}</option>
-                                    ))}
-                                  </select>
+                                  <div>{returnRequest.status}</div>
+                                  {returnRequest.refundProviderStatus && (
+                                    <div className="mt-1 text-[10px] text-slate-500">
+                                      PayU: {returnRequest.refundProviderStatus}
+                                    </div>
+                                  )}
+                                  {returnRequest.refundProviderMessage && (
+                                    <div className="mt-1 max-w-48 text-[10px] text-slate-400">
+                                      {returnRequest.refundProviderMessage}
+                                    </div>
+                                  )}
+                                </td>
+                                <td className="px-4 py-3">
+                                  <div className="flex flex-col items-start gap-2">
+                                    <select
+                                      value={returnRequest.status}
+                                      onChange={(e) => handleReturnStatusChange(returnRequest.id, e.target.value)}
+                                      disabled={updatingReturnId === returnRequest.id}
+                                      className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[10px] font-bold disabled:opacity-50"
+                                    >
+                                      {['Pending', 'Approved', 'Pickup Scheduled', 'Item Received', 'Refund Initiated', 'Refund Processing', 'Refunded', 'Rejected', 'Cancelled'].map(status => (
+                                        <option
+                                          key={status}
+                                          value={status}
+                                          disabled={status === 'Refund Processing' && returnRequest.status !== status}
+                                        >
+                                          {status}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    {returnRequest.transactionId &&
+                                      ['Refund Initiated', 'Refund Processing'].includes(returnRequest.status) &&
+                                      returnRequest.refundProviderStatus !== 'success' && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleCheckReturnRefund(returnRequest.id)}
+                                          disabled={updatingReturnId === returnRequest.id}
+                                          className="rounded-lg border border-blue-200 px-2 py-1 text-[10px] font-bold text-blue-700 disabled:opacity-50"
+                                        >
+                                          {updatingReturnId === returnRequest.id ? 'Checking...' : 'Check PayU'}
+                                        </button>
+                                      )}
+                                  </div>
                                 </td>
                               </tr>
                             ))}
@@ -6704,7 +6934,7 @@ export default function App() {
                         </table>
                       </div>
                       <p className="border-t border-slate-100 px-4 py-3 text-[10px] text-slate-500">
-                        For online payments, refund to the original payment method only after the returned item is received and inspected. Gateway/bank timing varies; do not promise a 5–10 minute settlement.
+                        Online refunds are submitted to PayU after the returned item is received and inspected. The status stays Refund Initiated until PayU confirms; bank settlement can take several business days. COD refunds must be transferred manually.
                       </p>
                     </div>
 

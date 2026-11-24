@@ -12,7 +12,12 @@ const axios = require('axios');
 const multer = require('multer');
 const crypto = require('crypto');
 const { generateInvoicePdf } = require('./utils/invoice');
-const { createPayuRequestHash, createPayuResponseHash } = require('./utils/payu');
+const {
+  createPayuCommandHash,
+  createPayuRefundForm,
+  createPayuRequestHash,
+  createPayuResponseHash
+} = require('./utils/payu');
 const { sendOtpFlow, verifyOtpFlow } = require('./utils/otpflow');
 const { normalizeInternationalPhone, normalizeIndianPhone } = require('./utils/phone');
 
@@ -32,6 +37,8 @@ const frontendUrl = (process.env.FRONTEND_URL || 'http://localhost:10000').repla
 const payuCallbackUrl = `${backendUrl}/api/payment/payu/callback`;
 const payuSuccessUrl = process.env.PAYU_SUCCESS_URL || payuCallbackUrl;
 const payuFailureUrl = process.env.PAYU_FAILURE_URL || payuCallbackUrl;
+const payuRefundCallbackUrl = process.env.PAYU_REFUND_CALLBACK_URL ||
+  `${backendUrl}/api/payment/payu/refund-callback`;
 const metaPixelId = process.env.META_PIXEL_ID || '';
 const metaAccessToken = process.env.META_ACCESS_TOKEN || '';
 const metaGraphApiVersion = process.env.META_GRAPH_API_VERSION || 'v22.0';
@@ -52,6 +59,7 @@ if (process.env.NODE_ENV === 'production') {
     ['PAYU_SUCCESS_URL', payuSuccessUrl],
     ['PAYU_FAILURE_URL', payuFailureUrl]
   ].map(([name, value]) => [name, parseConfiguredUrl(name, value)]);
+  const refundCallbackUrl = parseConfiguredUrl('PAYU_REFUND_CALLBACK_URL', payuRefundCallbackUrl);
   const paymentUrl = parseConfiguredUrl('PAYU_BASE_URL', payuBaseUrl);
   const errors = [];
 
@@ -65,6 +73,11 @@ if (process.env.NODE_ENV === 'production') {
     if (url.protocol !== 'https:') errors.push(`${name} must use HTTPS`);
     if (url.pathname !== '/api/payment/payu/callback' || url.search || url.hash) {
       errors.push(`${name} must be /api/payment/payu/callback without query or fragment`);
+    }
+    if (refundCallbackUrl.protocol !== 'https:' ||
+        refundCallbackUrl.pathname !== '/api/payment/payu/refund-callback' ||
+        refundCallbackUrl.search || refundCallbackUrl.hash) {
+      errors.push('PAYU_REFUND_CALLBACK_URL must be the HTTPS refund callback endpoint without query or fragment');
     }
   }
   if (paymentUrl.protocol !== 'https:' ||
@@ -365,8 +378,8 @@ const matchesHash = (expectedHash, suppliedHash) => {
 // CORS
 // =============================================
 const allowedOrigins = [
-  'https://atelimarket.shop',
-  'https://www.atelimarket.shop',
+  'https://velqra.co',
+  'https://www.velqra.co',
   frontendOrigin,
   'https://atelimarket-frontend-xzjb.onrender.com'
 ].concat((process.env.ALLOWED_ORIGINS || '')
@@ -392,7 +405,10 @@ if (process.env.NODE_ENV !== 'production') {
 
 app.use(cors((req, cb) => {
   const origin = req.header('Origin');
-  const isPayuCallback = req.path === '/api/payment/payu/callback';
+  const isPayuCallback = [
+    '/api/payment/payu/callback',
+    '/api/payment/payu/refund-callback'
+  ].includes(req.path);
   const payuOrigins = ['https://test.payu.in', 'https://secure.payu.in'];
   if (!origin) return cb(null, { origin: false });
   if (allowedOrigins.includes(origin) ||
@@ -898,6 +914,10 @@ const formatReturnRequest = (r) => {
     bankDetails: r.bank_details_snapshot || null,
     refundAmount: r.refund_amount,
     status: r.status,
+    refundRequestId: r.refund_request_id || null,
+    refundProviderStatus: r.refund_provider_status || null,
+    refundProviderMessage: r.refund_provider_message || '',
+    refundCompletedAt: r.refund_completed_at || null,
     adminNote: r.admin_note || '',
     statusHistory: r.status_history || [],
     createdAt: r.created_at,
@@ -1431,6 +1451,52 @@ app.post('/api/auth/reset-password', otpVerifyRateLimit, otpTargetVerifyRateLimi
 // =============================================
 // PRODUCTS
 // =============================================
+app.get('/api/sitemap-products.xml', async (req, res) => {
+  const products = [];
+  const pageSize = 1000;
+
+  try {
+    for (let offset = 0; offset < 50000; offset += pageSize) {
+      const { data, error } = await supabase
+        .from('products')
+        .select('id, updated_at, created_at')
+        .eq('is_active', true)
+        .order('id', { ascending: true })
+        .range(offset, offset + pageSize - 1);
+      if (error) throw error;
+
+      products.push(...(data || []));
+      if (!data || data.length < pageSize) break;
+    }
+
+    const xmlEscape = value => String(value).replace(/[&<>"']/g, character => ({
+      '&': '&amp;',
+      '<': '&lt;',
+      '>': '&gt;',
+      '"': '&quot;',
+      "'": '&apos;'
+    })[character]);
+    const productUrls = products.map(product => {
+      const productUrl = `https://velqra.co/product/${encodeURIComponent(product.id)}`;
+      const updatedAt = product.updated_at || product.created_at;
+      const timestamp = updatedAt ? new Date(updatedAt) : null;
+      const lastModified = timestamp && Number.isFinite(timestamp.getTime())
+        ? `<lastmod>${timestamp.toISOString()}</lastmod>`
+        : '';
+      return `<url><loc>${xmlEscape(productUrl)}</loc>${lastModified}</url>`;
+    }).join('');
+
+    res
+      .status(200)
+      .type('application/xml')
+      .set('Cache-Control', 'public, max-age=3600, stale-while-revalidate=86400')
+      .send(`<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${productUrls}</urlset>`);
+  } catch (error) {
+    console.error('Product sitemap error:', error);
+    res.status(503).type('text/plain').send('Product sitemap is temporarily unavailable');
+  }
+});
+
 app.get('/api/products', async (req, res) => {
   try {
     const { category, search, sort } = req.query;
@@ -2677,28 +2743,38 @@ app.post('/api/payment/payu/initiate', optionalAuth, noStore, async (req, res) =
   }
 });
 
-const verifyPayuTransaction = async (txnid) => {
-  if (!payuKey || !payuSalt) throw new Error('PayU is not configured');
-
+const getPayuPostServiceUrl = () => {
   const paymentUrl = parseConfiguredUrl('PAYU_BASE_URL', payuBaseUrl);
-  let verifyUrl;
   if (paymentUrl.hostname === 'test.payu.in') {
-    verifyUrl = 'https://test.payu.in/merchant/postservice.php?form=2';
-  } else if (paymentUrl.hostname === 'secure.payu.in') {
-    verifyUrl = 'https://info.payu.in/merchant/postservice.php?form=2';
-  } else {
-    throw new Error('PAYU_BASE_URL must use a supported PayU host');
+    return 'https://test.payu.in/merchant/postservice.php?form=2';
   }
+  if (paymentUrl.hostname === 'secure.payu.in') {
+    return 'https://info.payu.in/merchant/postservice.php?form=2';
+  }
+  throw new Error('PAYU_BASE_URL must use a supported PayU host');
+};
 
-  const command = 'verify_payment';
-  const hash = crypto.createHash('sha512')
-    .update(`${payuKey}|${command}|${txnid}|${payuSalt}`)
-    .digest('hex');
-  const form = new URLSearchParams({ key: payuKey, command, var1: txnid, hash });
-  const { data } = await axios.post(verifyUrl, form.toString(), {
+const postPayuCommand = async (command, var1, fields = {}) => {
+  if (!payuKey || !payuSalt) throw new Error('PayU is not configured');
+  const form = new URLSearchParams({
+    key: payuKey,
+    command,
+    var1: String(var1),
+    ...fields,
+    hash: createPayuCommandHash({ key: payuKey, command, var1: String(var1), salt: payuSalt })
+  });
+  const { data } = await axios.post(getPayuPostServiceUrl(), form.toString(), {
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     timeout: 15000
   });
+  return data;
+};
+
+const verifyPayuTransaction = async (txnid) => {
+  if (!payuKey || !payuSalt) throw new Error('PayU is not configured');
+
+  const command = 'verify_payment';
+  const data = await postPayuCommand(command, txnid);
   const transaction = data?.transaction_details?.[txnid];
   const transactionStatus = String(transaction?.status || '').toLowerCase();
   const unmappedStatus = String(transaction?.unmappedstatus || '').toLowerCase();
@@ -2714,6 +2790,230 @@ const verifyPayuTransaction = async (txnid) => {
     amount,
     mihpayid: String(transaction?.mihpayid || '')
   };
+};
+
+const getPayuRefundStatus = async (requestId) => {
+  const data = await postPayuCommand('check_action_status_txnid', requestId);
+  const requestDetails = data?.transaction_details?.[requestId];
+  const refund = requestDetails?.[requestId] || requestDetails;
+  if (Number(data?.status) !== 1 || !refund || typeof refund !== 'object') {
+    throw new Error('PayU did not return refund status details');
+  }
+  return refund;
+};
+
+const getPayuRefundByToken = async (transactionId, token) => {
+  const data = await postPayuCommand('getAllRefundsFromTxnIds', transactionId);
+  const refundGroups = data?.['Refund Details'] || data?.refund_details || {};
+  const flattenRefunds = value => {
+    if (Array.isArray(value)) return value.flatMap(flattenRefunds);
+    if (!value || typeof value !== 'object') return [];
+    if ('RefundToken' in value || 'token' in value) return [value];
+    return Object.values(value).flatMap(flattenRefunds);
+  };
+  const refunds = flattenRefunds(refundGroups);
+  return refunds.find(refund =>
+    String(refund.RefundToken || refund.token || '') === token
+  ) || null;
+};
+
+const normalizePayuRefundDetails = (refund, requestId) => ({
+  requestId: String(refund.request_id || refund.requestId || refund.RequestID || requestId || ''),
+  token: String(refund.token || refund.RefundToken || ''),
+  mihpayid: String(refund.mihpayid || refund.PayuID || refund.payu_id || '').trim(),
+  merchantTransactionId: String(
+    refund.merchantTxnId || refund.txnid || refund.TxnID || refund.transaction_id || ''
+  ).trim(),
+  amount: Number(refund.amt ?? refund.amount ?? refund.Amount),
+  status: String(refund.status || refund.refund_status || refund.Status || '').trim().toLowerCase(),
+  message: String(refund.msg || refund.message || refund.remark || '').slice(0, 500)
+});
+
+const appendOrderReturnStatus = async (orderId, status, details) => {
+  const { data: order, error } = await supabase
+    .from('orders')
+    .select('status_history')
+    .eq('id', orderId)
+    .maybeSingle();
+  if (error) throw error;
+  if (!order) throw new Error('Order for return request was not found');
+
+  const history = Array.isArray(order.status_history) ? [...order.status_history] : [];
+  const orderStatus = `Return ${status}`;
+  if (!history.some(entry => entry.status === orderStatus)) {
+    history.push({
+      status: orderStatus,
+      timestamp: new Date().toISOString(),
+      updatedBy: 'PayU',
+      details: details || ''
+    });
+  }
+
+  const { error: updateError } = await supabase
+    .from('orders')
+    .update({
+      status: orderStatus,
+      status_history: history,
+      updated_at: new Date().toISOString()
+    })
+    .eq('id', orderId);
+  if (updateError) throw updateError;
+};
+
+const finalizePayuReturnRefund = async (returnRequest, refund) => {
+  if (refund.status !== 'success') {
+    throw new Error('PayU has not confirmed the refund as successful');
+  }
+
+  let updatedReturn = returnRequest;
+  if (returnRequest.status !== 'Refunded') {
+    const now = new Date().toISOString();
+    const history = Array.isArray(returnRequest.status_history)
+      ? [...returnRequest.status_history]
+      : [];
+    history.push({
+      status: 'Refunded',
+      timestamp: now,
+      updatedBy: 'PayU',
+      note: `PayU confirmed refund request ${refund.requestId}`
+    });
+
+    const { data, error } = await supabase
+      .from('return_requests')
+      .update({
+        status: 'Refunded',
+        refund_request_id: refund.requestId,
+        refund_provider_status: 'success',
+        refund_provider_message: refund.message || 'Refund completed by PayU',
+        refund_completed_at: now,
+        status_history: history,
+        updated_at: now
+      })
+      .eq('id', returnRequest.id)
+      .eq('refund_request_token', returnRequest.refund_request_token)
+      .in('status', ['Refund Processing', 'Refund Initiated'])
+      .select()
+      .maybeSingle();
+    if (error) throw error;
+
+    if (data) {
+      updatedReturn = data;
+    } else {
+      const { data: current, error: currentError } = await supabase
+        .from('return_requests')
+        .select('*')
+        .eq('id', returnRequest.id)
+        .maybeSingle();
+      if (currentError) throw currentError;
+      if (!current || current.status !== 'Refunded') {
+        throw new Error('Return status changed before PayU refund confirmation was saved');
+      }
+      updatedReturn = current;
+    }
+  }
+
+  await appendOrderReturnStatus(
+    updatedReturn.order_id,
+    'Refunded',
+    `PayU refund request ${refund.requestId} completed`
+  );
+  return updatedReturn;
+};
+
+const savePayuRefundProgress = async (returnRequest, refund) => {
+  const now = new Date().toISOString();
+  const status = refund.status || 'unknown';
+  const history = Array.isArray(returnRequest.status_history)
+    ? [...returnRequest.status_history]
+    : [];
+  history.push({
+    status: 'PayU Refund Status',
+    timestamp: now,
+    updatedBy: 'PayU',
+    note: refund.message || status,
+    requestId: refund.requestId || null
+  });
+
+  const { data, error } = await supabase
+    .from('return_requests')
+    .update({
+      status: 'Refund Initiated',
+      refund_request_id: refund.requestId || returnRequest.refund_request_id || null,
+      refund_mihpayid: refund.mihpayid || returnRequest.refund_mihpayid || null,
+      refund_provider_status: status,
+      refund_provider_message: refund.message || null,
+      status_history: history,
+      updated_at: now
+    })
+    .eq('id', returnRequest.id)
+    .eq('refund_request_token', returnRequest.refund_request_token)
+    .in('status', ['Refund Processing', 'Refund Initiated'])
+    .select()
+    .maybeSingle();
+  if (error) throw error;
+  if (data) return data;
+
+  const { data: current, error: currentError } = await supabase
+    .from('return_requests')
+    .select('*')
+    .eq('id', returnRequest.id)
+    .maybeSingle();
+  if (currentError) throw currentError;
+  if (!current) throw new Error('Return request was not found after PayU update');
+  return current;
+};
+
+const validatePayuRefundDetails = (returnRequest, refund) => {
+  const normalized = normalizePayuRefundDetails(refund, returnRequest.refund_request_id);
+  return normalized.requestId &&
+    normalized.requestId === String(returnRequest.refund_request_id || normalized.requestId) &&
+    normalized.token === returnRequest.refund_request_token &&
+    normalized.mihpayid === returnRequest.refund_mihpayid &&
+    (!normalized.merchantTransactionId ||
+      normalized.merchantTransactionId === returnRequest.payment_transaction_id) &&
+    Number.isFinite(normalized.amount) &&
+    normalized.amount.toFixed(2) === Number(returnRequest.refund_amount).toFixed(2)
+    ? normalized
+    : null;
+};
+
+const refreshPayuReturnRefund = async (returnRequest) => {
+  let requestId = String(returnRequest.refund_request_id || '');
+  if (!requestId) {
+    const byToken = await getPayuRefundByToken(
+      returnRequest.payment_transaction_id,
+      returnRequest.refund_request_token
+    );
+    if (!byToken) return null;
+    const matched = normalizePayuRefundDetails(byToken);
+    if (!matched.requestId) throw new Error('PayU refund lookup returned no request ID');
+
+    const { data, error } = await supabase
+      .from('return_requests')
+      .update({
+        refund_request_id: matched.requestId,
+        refund_provider_status: matched.status || 'queued',
+        refund_provider_message: matched.message || null,
+        updated_at: new Date().toISOString()
+      })
+      .eq('id', returnRequest.id)
+      .eq('refund_request_token', returnRequest.refund_request_token)
+      .in('status', ['Refund Processing', 'Refund Initiated'])
+      .select()
+      .maybeSingle();
+    if (error) throw error;
+    if (!data) throw new Error('Return request changed during PayU refund lookup');
+    Object.assign(returnRequest, data);
+    requestId = matched.requestId;
+  }
+
+  const providerRefund = await getPayuRefundStatus(requestId);
+  const refund = validatePayuRefundDetails(returnRequest, providerRefund);
+  if (!refund) throw new Error('PayU refund details did not match this return request');
+  if (refund.status === 'success') {
+    return finalizePayuReturnRefund(returnRequest, refund);
+  }
+  return savePayuRefundProgress(returnRequest, refund);
 };
 
 const markPayuOrderVerified = async (order, transaction) => {
@@ -4051,24 +4351,199 @@ app.get('/api/admin/returns', requireAdmin, async (req, res) => {
 app.patch('/api/admin/returns/:id/status', requireAdmin, async (req, res) => {
   try {
     const { status, adminNote } = req.body;
-    const valid = ['Pending', 'Approved', 'Rejected', 'Pickup Scheduled', 'Item Received', 'Refund Initiated', 'Refunded', 'Cancelled'];
+    const valid = ['Pending', 'Approved', 'Rejected', 'Pickup Scheduled', 'Item Received', 'Refund Initiated', 'Refund Processing', 'Refunded', 'Cancelled'];
     if (!valid.includes(status)) {
       return res.status(400).json({ success: false, message: 'Invalid return status' });
     }
 
-    const { data: ret } = await supabase
+    const { data: ret, error: returnLookupError } = await supabase
       .from('return_requests')
       .select('*')
       .eq('id', req.params.id)
-      .single();
+      .maybeSingle();
 
+    if (returnLookupError) throw returnLookupError;
     if (!ret) return res.status(404).json({ success: false, message: 'Not found' });
+    const isOnlineReturn = Boolean(ret.payment_transaction_id);
+
+    if (status === 'Refunded' && isOnlineReturn) {
+      if (ret.status === 'Refunded' && ret.refund_provider_status === 'success') {
+        return res.json({
+          success: true,
+          message: 'PayU has already confirmed this refund.',
+          returnRequest: formatReturnRequest(ret)
+        });
+      }
+      if (!['Item Received', 'Refund Initiated', 'Refund Processing'].includes(ret.status)) {
+        return res.status(409).json({
+          success: false,
+          message: `Cannot initiate a refund while the return is ${ret.status}.`
+        });
+      }
+
+      if (ret.refund_request_token && ret.refund_provider_status !== 'failure') {
+        const refreshed = await refreshPayuReturnRefund(ret);
+        const latest = refreshed || ret;
+        if (latest.status === 'Refunded') {
+          return res.json({
+            success: true,
+            message: 'PayU confirmed the refund.',
+            returnRequest: formatReturnRequest(latest)
+          });
+        }
+        return res.status(202).json({
+          success: true,
+          message: 'Refund is still being processed by PayU. Check its status before taking further action.',
+          returnRequest: formatReturnRequest(latest)
+        });
+      }
+
+      const { data: order, error: orderError } = await supabase
+        .from('orders')
+        .select('*')
+        .eq('id', ret.order_id)
+        .maybeSingle();
+      if (orderError) throw orderError;
+      if (!order || order.payment_method !== 'online' ||
+          order.reference_id !== ret.payment_transaction_id) {
+        return res.status(409).json({
+          success: false,
+          message: 'The return does not match an online PayU order.'
+        });
+      }
+      if (!isOnlinePaymentVerified(order)) {
+        return res.status(409).json({
+          success: false,
+          message: 'The original PayU payment is not confirmed as captured.'
+        });
+      }
+      const refundAmount = Number(ret.refund_amount);
+      if (!Number.isFinite(refundAmount) || refundAmount <= 0) {
+        return res.status(400).json({ success: false, message: 'Invalid refund amount on this return.' });
+      }
+
+      const verification = await verifyPayuTransaction(ret.payment_transaction_id);
+      if (!verification.captured ||
+          verification.amount.toFixed(2) !== Number(order.total).toFixed(2) ||
+          refundAmount > verification.amount ||
+          !verification.mihpayid) {
+        return res.status(409).json({
+          success: false,
+          message: 'PayU could not verify the captured payment and refund amount for this order.'
+        });
+      }
+
+      const token = crypto.randomBytes(11).toString('hex');
+      const now = new Date().toISOString();
+      const history = Array.isArray(ret.status_history) ? [...ret.status_history] : [];
+      history.push({
+        status: 'Refund Initiated',
+        timestamp: now,
+        updatedBy: 'Admin',
+        note: adminNote || 'Automatic PayU refund requested'
+      });
+      let claimQuery = supabase
+        .from('return_requests')
+        .update({
+          status: 'Refund Initiated',
+          refund_amount: refundAmount,
+          refund_request_token: token,
+          refund_request_id: null,
+          refund_mihpayid: verification.mihpayid,
+          refund_provider_status: 'processing',
+          refund_provider_message: 'Submitting refund request to PayU',
+          refund_completed_at: null,
+          admin_note: adminNote || ret.admin_note || null,
+          status_history: history,
+          updated_at: now
+        })
+        .eq('id', ret.id)
+        .eq('status', ret.status);
+      if (ret.refund_request_token) {
+        claimQuery = claimQuery.eq('refund_request_token', ret.refund_request_token);
+      } else {
+        claimQuery = claimQuery.is('refund_request_token', null);
+      }
+      const { data: claimed, error: claimError } = await claimQuery.select().maybeSingle();
+      if (claimError) throw claimError;
+      if (!claimed) {
+        return res.status(409).json({
+          success: false,
+          message: 'This return was updated by another request. Refresh and check its refund status.'
+        });
+      }
+
+      let payuResponse;
+      try {
+        const form = createPayuRefundForm({
+          key: payuKey,
+          salt: payuSalt,
+          payuId: verification.mihpayid,
+          token,
+          amount: refundAmount,
+          callbackUrl: payuRefundCallbackUrl
+        });
+        const { data } = await axios.post(getPayuPostServiceUrl(), form.toString(), {
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          timeout: 15000
+        });
+        payuResponse = data;
+      } catch (error) {
+        console.error('PayU refund initiation outcome is unknown:', error.message);
+        const { data: latest, error: latestError } = await supabase
+          .from('return_requests')
+          .select('*')
+          .eq('id', claimed.id)
+          .maybeSingle();
+        if (latestError) throw latestError;
+        if (latest && latest.status !== 'Refunded') {
+          await appendOrderReturnStatus(
+            ret.order_id,
+            'Refund Initiated',
+            'PayU refund request submitted; awaiting provider reconciliation'
+          );
+        }
+        return res.status(202).json({
+          success: true,
+          message: 'PayU did not return a definitive response. The refund is held for reconciliation; check its status before retrying.',
+          returnRequest: formatReturnRequest(latest || claimed)
+        });
+      }
+
+      const accepted = Number(payuResponse?.status) === 1 ||
+        String(payuResponse?.error_code || '') === '102';
+      const refund = {
+        requestId: String(payuResponse?.request_id || payuResponse?.txn_update_id || ''),
+        token,
+        mihpayid: verification.mihpayid,
+        amount: refundAmount,
+        status: accepted ? 'queued' : 'failure',
+        message: String(payuResponse?.msg || payuResponse?.message || '').slice(0, 500)
+      };
+      const updatedReturn = await savePayuRefundProgress(claimed, refund);
+      if (updatedReturn.status !== 'Refunded') {
+        await appendOrderReturnStatus(
+          ret.order_id,
+          'Refund Initiated',
+          'Automatic PayU refund submitted for processing'
+        );
+      }
+      return res.json({
+        success: true,
+        message: accepted
+          ? 'PayU accepted the refund request. It will show as Refunded only after PayU confirms completion.'
+          : `PayU did not accept the refund request. ${refund.message || 'Check the provider status before retrying.'}`,
+        returnRequest: formatReturnRequest(updatedReturn)
+      });
+    }
+
     const allowedTransitions = {
       Pending: ['Approved', 'Rejected', 'Cancelled'],
       Approved: ['Pickup Scheduled', 'Item Received', 'Rejected', 'Cancelled'],
       'Pickup Scheduled': ['Item Received', 'Cancelled'],
-      'Item Received': ['Refund Initiated', 'Rejected'],
+      'Item Received': ['Refund Initiated', 'Rejected', ...(isOnlineReturn ? ['Refunded'] : [])],
       'Refund Initiated': ['Refunded'],
+      'Refund Processing': ['Refunded'],
       Refunded: [],
       Rejected: [],
       Cancelled: []
@@ -4089,19 +4564,18 @@ app.patch('/api/admin/returns/:id/status', requireAdmin, async (req, res) => {
       note: adminNote || `Status changed to ${status}`
     });
 
-        // 👇 FIX — order status naming consistent rakho
     const orderStatusMap = {
-      'Pending': 'Return Requested',
-      'Approved': 'Return Approved',
-      'Rejected': 'Return Rejected',
+      Pending: 'Return Requested',
+      Approved: 'Return Approved',
+      Rejected: 'Return Rejected',
       'Pickup Scheduled': 'Return Pickup Scheduled',
       'Item Received': 'Return Item Received',
       'Refund Initiated': 'Return Refund Initiated',
-      'Refunded': 'Return Refunded',
-      'Cancelled': 'Delivered'  // cancel pe order wapas Delivered
+      Refunded: 'Return Refunded',
+      Cancelled: 'Delivered'
     };
 
-    const { data: updated } = await supabase
+    const { data: updated, error: updateError } = await supabase
       .from('return_requests')
       .update({
         status,
@@ -4111,13 +4585,16 @@ app.patch('/api/admin/returns/:id/status', requireAdmin, async (req, res) => {
       })
       .eq('id', req.params.id)
       .select()
-      .single();
+      .maybeSingle();
+    if (updateError) throw updateError;
+    if (!updated) return res.status(409).json({ success: false, message: 'Return status changed. Refresh and try again.' });
 
-    const { data: order } = await supabase
+    const { data: order, error: orderError } = await supabase
       .from('orders')
       .select('status_history')
       .eq('id', ret.order_id)
-      .single();
+      .maybeSingle();
+    if (orderError) throw orderError;
     const oHistory = Array.isArray(order?.status_history) ? [...order.status_history] : [];
     oHistory.push({
       status: `Return ${status}`,
@@ -4125,11 +4602,12 @@ app.patch('/api/admin/returns/:id/status', requireAdmin, async (req, res) => {
       updatedBy: 'Admin',
       details: adminNote || ''
     });
-        await supabase.from('orders').update({
+    const { error: orderUpdateError } = await supabase.from('orders').update({
       status: orderStatusMap[status] || `Return ${status}`,
       status_history: oHistory,
       updated_at: now
     }).eq('id', ret.order_id);
+    if (orderUpdateError) throw orderUpdateError;
 
     res.json({
       success: true,
@@ -4139,6 +4617,107 @@ app.patch('/api/admin/returns/:id/status', requireAdmin, async (req, res) => {
   } catch (error) {
     console.error('Admin return status error:', error);
     res.status(500).json({ success: false, message: 'Server error' });
+  }
+});
+
+app.post('/api/admin/returns/:id/check-refund', requireAdmin, async (req, res) => {
+  try {
+    const { data: ret, error } = await supabase
+      .from('return_requests')
+      .select('*')
+      .eq('id', req.params.id)
+      .maybeSingle();
+    if (error) throw error;
+    if (!ret) return res.status(404).json({ success: false, message: 'Return request not found.' });
+    if (!ret.payment_transaction_id || !ret.refund_request_token) {
+      return res.status(409).json({ success: false, message: 'No PayU refund request is available to check.' });
+    }
+    if (ret.status === 'Refunded' && ret.refund_provider_status === 'success') {
+      return res.json({
+        success: true,
+        message: 'PayU has confirmed this refund.',
+        returnRequest: formatReturnRequest(ret)
+      });
+    }
+    if (!['Refund Processing', 'Refund Initiated'].includes(ret.status)) {
+      return res.status(409).json({
+        success: false,
+        message: `Cannot check a PayU refund while the return is ${ret.status}.`
+      });
+    }
+
+    const updated = await refreshPayuReturnRefund(ret);
+    if (!updated) {
+      return res.status(202).json({
+        success: true,
+        message: 'PayU has not returned a refund request for this token yet. Check again later.',
+        returnRequest: formatReturnRequest(ret)
+      });
+    }
+    return res.status(updated.status === 'Refunded' ? 200 : 202).json({
+      success: true,
+      message: updated.status === 'Refunded'
+        ? 'PayU confirmed the refund.'
+        : `PayU refund status: ${updated.refund_provider_status || 'pending'}.`,
+      returnRequest: formatReturnRequest(updated)
+    });
+  } catch (error) {
+    console.error('PayU refund status check failed:', error.message);
+    res.status(502).json({
+      success: false,
+      message: 'Could not verify the refund with PayU. No refund status was assumed.'
+    });
+  }
+});
+
+app.post('/api/payment/payu/refund-callback', async (req, res) => {
+  try {
+    const callback = req.method === 'GET' ? req.query : req.body;
+    if (callback.key && String(callback.key) !== payuKey) {
+      return res.status(401).send('Invalid merchant key');
+    }
+    const token = String(callback.token || callback.RefundToken || '');
+    if (!token) return res.status(400).send('Missing refund token');
+
+    const { data: ret, error } = await supabase
+      .from('return_requests')
+      .select('*')
+      .eq('refund_request_token', token)
+      .maybeSingle();
+    if (error) throw error;
+    if (!ret) return res.status(404).send('Refund request not found');
+
+    const callbackMerchantTxnId = String(callback.merchantTxnId || callback.txnid || '').trim();
+    if (!callbackMerchantTxnId || callbackMerchantTxnId !== ret.payment_transaction_id) {
+      return res.status(409).send('Merchant transaction does not match');
+    }
+    if (callback.amt && Number(callback.amt).toFixed(2) !== Number(ret.refund_amount).toFixed(2)) {
+      return res.status(409).send('Refund amount does not match');
+    }
+    const callbackRequestId = String(
+      callback.request_id || callback.RequestID || callback.txn_update_id ||
+      ret.refund_request_id || ''
+    );
+    if (!callbackRequestId) return res.status(400).send('Missing PayU refund request ID');
+    if (ret.refund_request_id && callbackRequestId !== ret.refund_request_id) {
+      return res.status(409).send('PayU refund request ID does not match');
+    }
+
+    const providerRefund = await getPayuRefundStatus(callbackRequestId);
+    const refund = validatePayuRefundDetails(ret, providerRefund);
+    if (!refund) return res.status(409).send('PayU refund status could not be matched');
+    if (callback.mihpayid && String(callback.mihpayid).trim() !== refund.mihpayid) {
+      return res.status(409).send('PayU payment ID does not match');
+    }
+    if (refund.status === 'success') {
+      await finalizePayuReturnRefund(ret, refund);
+    } else {
+      await savePayuRefundProgress(ret, refund);
+    }
+    return res.status(200).send('OK');
+  } catch (error) {
+    console.error('PayU refund callback verification failed:', error.message);
+    return res.status(503).send('Refund status verification unavailable');
   }
 });
 
