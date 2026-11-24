@@ -81,8 +81,13 @@ const isVerifiedOnlineOrder = (order) =>
   order.statusHistory.some(entry =>
     entry?.status === 'Payment Verified' && entry?.updatedBy === 'PayU'
   );
+const canPrintShippingLabel = (order) =>
+  isVerifiedOnlineOrder(order) ||
+  (order?.paymentMethod === 'cod' &&
+    ['Confirmed', 'Shipped', 'Delivered'].includes(order.status));
 const getShippingLabelHtml = (order) => {
   const delivery = order.delivery || {};
+  const isCOD = order.paymentMethod === 'cod';
   const addressLines = [
     delivery.address,
     delivery.landmark,
@@ -137,10 +142,10 @@ const getShippingLabelHtml = (order) => {
           </section>
           <div class="order">
             <span>ORDER #${escapeHtml(String(order._id || order.id || '').slice(-8).toUpperCase())}</span>
-            <span>ONLINE · PAID</span>
+            <span>${isCOD ? 'CASH ON DELIVERY' : 'ONLINE · PAID'}</span>
           </div>
           <ul>${items}</ul>
-          <div class="paid">Payment verified by PayU</div>
+          ${isCOD ? '' : '<div class="paid">Payment verified by PayU</div>'}
         </main>
       </body>
     </html>`;
@@ -5046,7 +5051,9 @@ export default function App() {
         headers: { Authorization: `Bearer ${token}` }
       });
       if (res.data.success) {
-        setOrders(prev => prev.map(order => order._id === orderId ? res.data.order : order));
+        setOrders(prev => prev.map(order => order._id === orderId
+          ? { ...order, ...res.data.order }
+          : order));
         showToast('✅ Order status updated', 'success');
       }
     } catch (err) {
@@ -6600,7 +6607,7 @@ export default function App() {
                                   </td>
                                   <td className="py-3 px-4">
                                     <div className="flex flex-col gap-1">
-                                      {isVerifiedOnlineOrder(order) && (
+                                      {canPrintShippingLabel(order) && (
                                         <button
                                           type="button"
                                           onClick={() => handlePrintShippingLabel(order)}
