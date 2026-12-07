@@ -1,0 +1,89 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { buildShiprocketPayload, createShiprocketOrder } = require('../utils/shiprocket');
+
+const env = {
+  SHIPROCKET_EMAIL: 'shipments@example.com',
+  SHIPROCKET_PASSWORD: 'test-password',
+  SHIPROCKET_PICKUP_LOCATION: 'Main Warehouse'
+};
+
+const order = {
+  id: 'order-123',
+  user_name: 'Ada Lovelace',
+  user_email: '',
+  payment_method: 'cod',
+  total: 250,
+  delivery: {
+    fullName: 'Ada Lovelace',
+    phone: '+919876543210',
+    email: '',
+    address: '12 Main Street',
+    landmark: 'Near Park',
+    city: 'Gurugram',
+    state: 'Haryana',
+    pincode: '122001',
+    country: 'India',
+    countryCode: 'IN'
+  },
+  items: [{ product_id: 'product-1', name: 'Face Wash', price: 250, qty: 1 }]
+};
+
+test('builds a Shiprocket payload from the stored order with COD and package defaults', () => {
+  const payload = buildShiprocketPayload(order, {
+    ...env,
+    SHIPROCKET_DEFAULT_EMAIL: 'orders@example.com'
+  }, new Date('2026-12-07T12:00:00.000Z'));
+
+  assert.equal(payload.order_id, 'order-123');
+  assert.equal(payload.order_date, '2026-12-07 12:00:00');
+  assert.equal(payload.pickup_location, 'Main Warehouse');
+  assert.equal(payload.payment_method, 'COD');
+  assert.equal(payload.billing_phone, '9876543210');
+  assert.equal(payload.billing_email, 'orders@example.com');
+  assert.deepEqual(payload.order_items, [{
+    name: 'Face Wash',
+    sku: 'product-1',
+    units: 1,
+    selling_price: 250,
+    discount: 0,
+    tax: 0,
+    hsn: ''
+  }]);
+  assert.deepEqual(
+    [payload.length, payload.breadth, payload.height, payload.weight],
+    [10, 10, 10, 0.5]
+  );
+});
+
+test('authenticates and creates a Shiprocket order, returning provider IDs only', async () => {
+  const requests = [];
+  const result = await createShiprocketOrder(order, {
+    env: { ...env, SHIPROCKET_DEFAULT_EMAIL: 'orders@example.com' },
+    now: new Date('2026-12-07T12:00:00.000Z'),
+    httpClient: {
+      async post(url, body, options) {
+        requests.push({ url, body, options });
+        if (url.endsWith('/auth/login')) return { data: { token: 'access-token' } };
+        return { data: { order_id: 321, shipment_id: 654 } };
+      }
+    }
+  });
+
+  assert.equal(requests[0].url, 'https://apiv2.shiprocket.in/v1/external/auth/login');
+  assert.deepEqual(requests[0].body, {
+    email: 'shipments@example.com',
+    password: 'test-password'
+  });
+  assert.equal(requests[1].url, 'https://apiv2.shiprocket.in/v1/external/orders/create/adhoc');
+  assert.equal(requests[1].options.headers.Authorization, 'Bearer access-token');
+  assert.deepEqual(result, { status: 'created', orderId: '321', shipmentId: '654' });
+});
+
+test('reports missing credentials and rejects incomplete Shiprocket configuration', async () => {
+  assert.deepEqual(await createShiprocketOrder(order, { env: {} }), { status: 'not_configured' });
+  await assert.rejects(
+    createShiprocketOrder(order, { env: { SHIPROCKET_EMAIL: 'shipments@example.com' } }),
+    /Both SHIPROCKET_EMAIL and SHIPROCKET_PASSWORD are required/
+  );
+});
