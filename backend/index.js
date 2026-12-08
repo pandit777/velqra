@@ -20,7 +20,13 @@ const {
 } = require('./utils/payu');
 const { sendOtpFlow, verifyOtpFlow } = require('./utils/otpflow');
 const { normalizeInternationalPhone, normalizeIndianPhone } = require('./utils/phone');
-const { createShiprocketOrder } = require('./utils/shiprocket');
+const { createShiprocketOrder, getShiprocketErrorMessage } = require('./utils/shiprocket');
+const {
+  isValidShiprocketWebhookToken,
+  normalizeShiprocketWebhook,
+  mapShiprocketStatusToOrderStatus,
+  canApplyShiprocketOrderStatus
+} = require('./utils/shiprocketWebhook');
 const { canDriverDeliverOrder, canDriverReceiveReturn } = require('./utils/delivery');
 const { sendStatusEmail } = require('./utils/statusEmail');
 
@@ -851,6 +857,9 @@ const formatOrder = (order, includeAttribution = false) => {
     shiprocketStatus: order.shiprocket_status || 'not_created',
     shiprocketOrderId: order.shiprocket_order_id || null,
     shiprocketShipmentId: order.shiprocket_shipment_id || null,
+    shiprocketTrackingStatus: order.shiprocket_tracking_status || null,
+    shiprocketAwb: order.shiprocket_awb || null,
+    shiprocketCourier: order.shiprocket_courier || null,
     deliveryPersonId: order.delivery_person_id || null,
     createdAt: order.created_at, updatedAt: order.updated_at
   };
@@ -950,10 +959,7 @@ const syncOrderToShiprocket = async (order, { retry = false } = {}) => {
     }
     return result;
   } catch (error) {
-    const providerStatus = error.response?.status;
-    const errorMessage = providerStatus
-      ? `Shiprocket request failed with HTTP ${providerStatus}`
-      : String(error.message || 'Shiprocket request failed').slice(0, 500);
+    const errorMessage = getShiprocketErrorMessage(error);
     const { error: saveError } = await supabase.from('orders').update({
       shiprocket_status: 'failed',
       shiprocket_error: errorMessage,
@@ -961,7 +967,7 @@ const syncOrderToShiprocket = async (order, { retry = false } = {}) => {
     }).eq('id', order.id);
     if (saveError) console.error('Could not save Shiprocket failure status:', saveError.message);
     console.error(`Shiprocket order sync failed for ${order.id}: ${errorMessage}`);
-    return { status: 'failed' };
+    return { status: 'failed', error: errorMessage };
   }
 };
 
@@ -3844,6 +3850,72 @@ app.get('/api/orders/:id/tracking', requireAuth, async (req, res) => {
   }
 });
 
+app.post('/api/fulfillment-events', async (req, res) => {
+  try {
+    const configuredToken = process.env.SHIPROCKET_WEBHOOK_TOKEN || '';
+    if (!configuredToken) {
+      return res.status(503).json({ success: false, message: 'Fulfillment webhook is not configured' });
+    }
+    if (!isValidShiprocketWebhookToken(req.get('x-api-key') || '', configuredToken)) {
+      return res.status(401).json({ success: false, message: 'Unauthorized webhook request' });
+    }
+
+    const event = normalizeShiprocketWebhook(req.body);
+    if (!event) {
+      return res.status(400).json({ success: false, message: 'Invalid fulfillment event' });
+    }
+
+    const { data: order, error: lookupError } = await supabase.from('orders')
+      .select('id, status, status_history, payment_method, shiprocket_order_id, shiprocket_awb, shiprocket_courier')
+      .eq('id', event.orderId)
+      .maybeSingle();
+    if (lookupError) throw lookupError;
+    if (!order || String(order.shiprocket_order_id || '') !== event.shiprocketOrderId) {
+      return res.status(200).json({ success: true, ignored: true });
+    }
+
+    const mappedStatus = mapShiprocketStatusToOrderStatus(event.status);
+    const canUpdateOrder = mappedStatus &&
+      canApplyShiprocketOrderStatus(order.status, mappedStatus) &&
+      (order.payment_method !== 'online' || isOnlinePaymentVerified(order));
+    const statusChanged = Boolean(canUpdateOrder && mappedStatus !== order.status);
+    const statusHistory = Array.isArray(order.status_history) ? order.status_history : [];
+    const nextHistory = statusChanged
+      ? [...statusHistory, {
+        status: mappedStatus,
+        timestamp: new Date().toISOString(),
+        updatedBy: 'Shiprocket',
+        trackingStatus: event.status
+      }]
+      : statusHistory;
+    const updatedAt = new Date().toISOString();
+
+    const { data: updatedOrder, error: updateError } = await supabase.from('orders').update({
+      ...(statusChanged ? { status: mappedStatus, status_history: nextHistory } : {}),
+      shiprocket_tracking_status: event.status,
+      shiprocket_tracking_updated_at: updatedAt,
+      shiprocket_awb: event.awb || order.shiprocket_awb || null,
+      shiprocket_courier: event.courier || order.shiprocket_courier || null,
+      updated_at: updatedAt
+    }).eq('id', order.id)
+      .eq('shiprocket_order_id', event.shiprocketOrderId)
+      .select()
+      .maybeSingle();
+    if (updateError) throw updateError;
+    if (!updatedOrder) return res.status(200).json({ success: true, ignored: true });
+
+    if (statusChanged) dispatchStatusEmail('order', mappedStatus, updatedOrder);
+    res.json({
+      success: true,
+      status: updatedOrder.status,
+      shiprocketTrackingStatus: updatedOrder.shiprocket_tracking_status
+    });
+  } catch (error) {
+    console.error('Fulfillment webhook processing failed:', error.message);
+    res.status(500).json({ success: false, message: 'Could not process fulfillment event' });
+  }
+});
+
 function getOrderTimeline(order) {
   const timeline = [{
     status: 'Order Placed', description: 'Order placed successfully',
@@ -4039,7 +4111,11 @@ app.post('/api/admin/orders/:id/shiprocket/retry', requireAdmin, async (req, res
 
     const result = await syncOrderToShiprocket(order, { retry: true });
     if (result.status === 'failed') {
-      return res.status(502).json({ success: false, message: 'Shiprocket could not create the shipment' });
+      return res.status(502).json({
+        success: false,
+        message: 'Shiprocket could not create the shipment',
+        error: result.error || null
+      });
     }
     if (result.status === 'not_configured') {
       return res.status(503).json({ success: false, message: 'Shiprocket credentials are not configured' });
@@ -4461,7 +4537,11 @@ app.get('/api/admin/orders', requireAdmin, async (req, res) => {
     }
 
     res.json({
-      success: true, orders: orders.map(order => formatOrder(order, true)),
+      success: true,
+      orders: orders.map(order => ({
+        ...formatOrder(order, true),
+        shiprocketError: order.shiprocket_error || null
+      })),
       pagination: {
         page: parsedPage, limit: parsedLimit,
         total: visibleOrders.length, pages: Math.ceil(visibleOrders.length / parsedLimit)

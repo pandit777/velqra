@@ -55,6 +55,8 @@ The frontend defaults to the same-origin `/api` path. Vite proxies local develop
 ## Deployment
 
 - Render uses `backend/render.yaml` for both the API and static frontend. The frontend rewrite serves `index.html` for client-side routes such as `/product/:id`, so direct navigation and refresh work. Provide the values marked `sync: false` in the Render dashboard, including Supabase, JWT, OTPFlow, Resend, sender email, and PayU settings; do not commit credentials.
+- For live Shiprocket fulfillment, create an API user in Shiprocket and set `SHIPROCKET_EMAIL`, `SHIPROCKET_PASSWORD`, and the exact `SHIPROCKET_PICKUP_LOCATION` in Render. Set a strong `SHIPROCKET_WEBHOOK_TOKEN` in Render and use the same value as the Shiprocket webhook security token. Configure the webhook URL as `https://velqra-aeap.onrender.com/api/fulfillment-events`; Shiprocket sends the token in `x-api-key`.
+- Apply `20261207000000_add_shiprocket_order_sync.sql` and then `20261208000000_add_shiprocket_tracking_webhook.sql` in Supabase before deploying the webhook code. The webhook records the latest courier status and advances eligible orders to `Shipped` or `Delivered`.
 - To test the local frontend against the hosted API, temporarily add `http://localhost:10000` to the backend's `ALLOWED_ORIGINS` setting in Render. Remove it after testing.
 - Deploy `frontend` as the Vercel project root. Vercel builds to `dist` and rewrites client-side routes to `index.html`.
 - Set the Vercel build-time variable `VITE_API_URL` to the deployed backend's `/api` URL if it differs from the configured default.

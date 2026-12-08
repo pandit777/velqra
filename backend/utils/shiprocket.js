@@ -2,6 +2,20 @@ const axios = require('axios');
 
 const API_URL = 'https://apiv2.shiprocket.in/v1/external';
 
+const getShiprocketErrorMessage = (error) => {
+  const providerData = error.response?.data;
+  const providerDetails = providerData?.errors
+    ? JSON.stringify(providerData.errors)
+    : providerData?.message;
+  const reason = typeof providerDetails === 'string' && providerDetails
+    ? providerDetails
+    : String(error.message || 'Shiprocket request failed');
+  const message = error.response?.status
+    ? `Shiprocket request failed with HTTP ${error.response.status}: ${reason}`
+    : reason;
+  return message.slice(0, 500);
+};
+
 const getPositiveConfigNumber = (env, name, fallback) => {
   const value = Number(env[name] || fallback);
   if (!Number.isFinite(value) || value <= 0) {
@@ -135,4 +149,4 @@ const createShiprocketOrder = async (
   };
 };
 
-module.exports = { buildShiprocketPayload, createShiprocketOrder };
+module.exports = { buildShiprocketPayload, createShiprocketOrder, getShiprocketErrorMessage };

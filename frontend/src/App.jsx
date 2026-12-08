@@ -1051,7 +1051,7 @@ const ReturnRequestModal = ({ isOpen, onClose, order, onSuccess }) => {
               </div>
               <button
                 type="submit"
-                disabled={loading || otp.length < 6 || (isGuest && !challengeId)}
+                disabled={loading || otp.length < 6}
                 className="w-full bg-[#0B3C5D] text-white font-bold py-3 rounded-xl text-sm hover:bg-[#07263b] disabled:opacity-50"
               >
                 {loading ? '⏳ Verifying...' : '✅ Verify OTP'}

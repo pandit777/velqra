@@ -1,6 +1,16 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { buildShiprocketPayload, createShiprocketOrder } = require('../utils/shiprocket');
+const {
+  buildShiprocketPayload,
+  createShiprocketOrder,
+  getShiprocketErrorMessage
+} = require('../utils/shiprocket');
+const {
+  isValidShiprocketWebhookToken,
+  normalizeShiprocketWebhook,
+  mapShiprocketStatusToOrderStatus,
+  canApplyShiprocketOrderStatus
+} = require('../utils/shiprocketWebhook');
 
 const env = {
   SHIPROCKET_EMAIL: 'shipments@example.com',
@@ -86,4 +96,49 @@ test('reports missing credentials and rejects incomplete Shiprocket configuratio
     createShiprocketOrder(order, { env: { SHIPROCKET_EMAIL: 'shipments@example.com' } }),
     /Both SHIPROCKET_EMAIL and SHIPROCKET_PASSWORD are required/
   );
+});
+
+test('includes Shiprocket validation details in the saved failure reason', () => {
+  assert.equal(
+    getShiprocketErrorMessage({
+      message: 'Request failed',
+      response: {
+        status: 422,
+        data: { errors: { billing_pincode: ['The pincode is invalid'] } }
+      }
+    }),
+    'Shiprocket request failed with HTTP 422: {"billing_pincode":["The pincode is invalid"]}'
+  );
+  assert.equal(
+    getShiprocketErrorMessage({ message: 'Network Error' }),
+    'Network Error'
+  );
+});
+
+test('normalizes authenticated Shiprocket tracking events and maps safe order transitions', () => {
+  const event = normalizeShiprocketWebhook({
+    order_id: '123e4567-e89b-42d3-a456-426614174000',
+    sr_order_id: 321,
+    shipment_status: 'OUT FOR DELIVERY',
+    awb: 'awb-123',
+    courier_name: 'Courier'
+  });
+
+  assert.deepEqual(event, {
+    orderId: '123e4567-e89b-42d3-a456-426614174000',
+    shiprocketOrderId: '321',
+    status: 'OUT FOR DELIVERY',
+    awb: 'awb-123',
+    courier: 'Courier'
+  });
+  assert.equal(isValidShiprocketWebhookToken('shared-token', 'shared-token'), true);
+  assert.equal(isValidShiprocketWebhookToken('wrong-token', 'shared-token'), false);
+  assert.equal(normalizeShiprocketWebhook({ order_id: 'bad', sr_order_id: 321 }), null);
+  assert.equal(mapShiprocketStatusToOrderStatus('OUT_FOR_DELIVERY'), 'Shipped');
+  assert.equal(mapShiprocketStatusToOrderStatus('DELIVERED'), 'Delivered');
+  assert.equal(mapShiprocketStatusToOrderStatus('RTO'), null);
+  assert.equal(canApplyShiprocketOrderStatus('Confirmed', 'Shipped'), true);
+  assert.equal(canApplyShiprocketOrderStatus('Payment Verified', 'Shipped'), true);
+  assert.equal(canApplyShiprocketOrderStatus('Delivered', 'Shipped'), false);
+  assert.equal(canApplyShiprocketOrderStatus('Cancelled', 'Delivered'), false);
 });

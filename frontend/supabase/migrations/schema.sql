@@ -91,6 +91,10 @@ create table if not exists public.orders (
   shiprocket_order_id text,
   shiprocket_shipment_id text,
   shiprocket_error text,
+  shiprocket_tracking_status text,
+  shiprocket_tracking_updated_at timestamptz,
+  shiprocket_awb text,
+  shiprocket_courier text,
   delivery_person_id uuid references public.users (id) on delete set null,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
