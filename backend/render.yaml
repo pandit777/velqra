@@ -45,7 +45,7 @@ services:
       - key: RESEND_API_KEY
         sync: false
       - key: EMAIL_FROM
-        value: noreply@atelimarket.shop
+        value: "VELQRA <noreply@velqra.co>"
       - key: SMS_TEST_MODE
         value: "false"
       - key: PAYU_MERCHANT_KEY

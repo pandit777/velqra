@@ -31,7 +31,7 @@
 
 - Backend: `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, `JWT_SECRET`, `FRONTEND_URL`, `BACKEND_URL`.
 - Payments: `PAYU_MERCHANT_KEY`, `PAYU_SALT`, `PAYU_BASE_URL`, success/failure callback URLs.
-- SMS/email: provider credentials and test-mode variables.
+- SMS/email: provider credentials and test-mode variables. For Resend status emails, set `RESEND_API_KEY` and verify `velqra.co` in Resend; Render uses `VELQRA <noreply@velqra.co>` as the sender.
 - Render: never set secret values in `render.yaml`.
 
 ## Rollback
