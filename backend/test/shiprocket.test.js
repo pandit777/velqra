@@ -90,6 +90,41 @@ test('authenticates and creates a Shiprocket order, returning provider IDs only'
   assert.deepEqual(result, { status: 'created', orderId: '321', shipmentId: '654' });
 });
 
+test('extracts Shiprocket IDs from nested response data', async () => {
+  const result = await createShiprocketOrder(order, {
+    env: { ...env, SHIPROCKET_DEFAULT_EMAIL: 'orders@example.com' },
+    httpClient: {
+      async post(url) {
+        if (url.endsWith('/auth/login')) return { data: { token: 'access-token' } };
+        return { data: { data: [{ order_id: 321, shipment_id: 654 }] } };
+      }
+    }
+  });
+
+  assert.deepEqual(result, { status: 'created', orderId: '321', shipmentId: '654' });
+});
+
+test('includes safe Shiprocket response details when IDs are missing', async () => {
+  await assert.rejects(
+    createShiprocketOrder(order, {
+      env: { ...env, SHIPROCKET_DEFAULT_EMAIL: 'orders@example.com' },
+      httpClient: {
+        async post(url) {
+          if (url.endsWith('/auth/login')) return { data: { token: 'access-token' } };
+          return {
+            data: {
+              message: 'Order already exists',
+              status_code: 400,
+              order_id: 321
+            }
+          };
+        }
+      }
+    }),
+    /Order already exists; status_code: 400/
+  );
+});
+
 test('reports missing credentials and rejects incomplete Shiprocket configuration', async () => {
   assert.deepEqual(await createShiprocketOrder(order, { env: {} }), { status: 'not_configured' });
   await assert.rejects(

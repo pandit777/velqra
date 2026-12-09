@@ -24,6 +24,50 @@ const getPositiveConfigNumber = (env, name, fallback) => {
   return value;
 };
 
+const getShiprocketResponseObjects = (responseData) => {
+  const asObjects = (value) => {
+    const values = Array.isArray(value) ? value : [value];
+    return values.filter(item => item && typeof item === 'object' && !Array.isArray(item));
+  };
+
+  return [
+    ...asObjects(responseData),
+    ...asObjects(responseData?.data),
+    ...asObjects(responseData?.data?.data),
+    ...asObjects(responseData?.order)
+  ];
+};
+
+const getShiprocketResponseValue = (responseObjects, keys) => {
+  for (const responseObject of responseObjects) {
+    for (const key of keys) {
+      const value = responseObject[key];
+      if (value !== null && value !== undefined && String(value).trim()) return value;
+    }
+  }
+  return null;
+};
+
+const getMissingShiprocketIdsMessage = (responseData, responseObjects) => {
+  const providerMessage = responseObjects
+    .map(responseObject => responseObject.message || responseObject.error)
+    .find(value => typeof value === 'string' && value.trim());
+  const statusCode = getShiprocketResponseValue(responseObjects, ['status_code', 'statusCode']);
+  const responseFields = [...new Set(responseObjects.flatMap(responseObject => Object.keys(responseObject)))]
+    .slice(0, 20)
+    .join(', ');
+  const details = [
+    providerMessage ? providerMessage.trim().slice(0, 300) : null,
+    statusCode ? `status_code: ${statusCode}` : null,
+    responseFields ? `response fields: ${responseFields}` : null,
+    !responseObjects.length && responseData != null ? 'unrecognized response format' : null
+  ].filter(Boolean);
+
+  return `Shiprocket order response did not include order and shipment IDs${
+    details.length ? ` (${details.join('; ')})` : ''
+  }`;
+};
+
 const buildShiprocketPayload = (order, env = process.env, now = new Date()) => {
   const delivery = order.delivery || {};
   const [customerName, ...lastNameParts] = String(delivery.fullName || order.user_name || 'Customer')
@@ -135,11 +179,11 @@ const createShiprocketOrder = async (
       headers: { Authorization: `Bearer ${token}` }
     }
   );
-  const result = orderResponse.data?.data || orderResponse.data;
-  const shiprocketOrderId = result?.order_id;
-  const shipmentId = result?.shipment_id;
+  const responseObjects = getShiprocketResponseObjects(orderResponse.data);
+  const shiprocketOrderId = getShiprocketResponseValue(responseObjects, ['order_id', 'orderId']);
+  const shipmentId = getShiprocketResponseValue(responseObjects, ['shipment_id', 'shipmentId']);
   if (shiprocketOrderId == null || shipmentId == null) {
-    throw new Error('Shiprocket order response did not include order and shipment IDs');
+    throw new Error(getMissingShiprocketIdsMessage(orderResponse.data, responseObjects));
   }
 
   return {
