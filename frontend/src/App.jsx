@@ -935,6 +935,9 @@ const ReturnRequestModal = ({ isOpen, onClose, order, onSuccess }) => {
     if (isOnlineOrder && !transactionId.trim()) {
       return setSubmitError('Enter the PayU transaction ID for this order');
     }
+    if (returnFeesExceedSubtotal) {
+      return setSubmitError('Return deductions equal or exceed the selected items value. Select items with a higher refundable value.');
+    }
 
     setSubmitting(true);
     setSubmitError('');
@@ -964,10 +967,20 @@ const ReturnRequestModal = ({ isOpen, onClose, order, onSuccess }) => {
   };
 
   // Refund estimate
-  const refundAmount = Object.entries(selectedItems).reduce((sum, [pid, qty]) => {
-    const item = (order.items || []).find(i => (i.product_id || i._id || i.id) === pid);
-    return sum + ((item?.price || 0) * qty);
-  }, 0);
+  const isOnlineOrder = order.paymentMethod === 'online';
+  const selectedReturnItems = Object.entries(selectedItems)
+    .filter(([, qty]) => qty > 0)
+    .map(([pid, qty]) => {
+      const item = (order.items || []).find(i => (i.product_id || i._id || i.id) === pid);
+      return { subtotalPaise: Math.round((Number(item?.price) || 0) * 100) * qty };
+    });
+  const refundSubtotalPaise = selectedReturnItems.reduce((sum, item) => sum + item.subtotalPaise, 0);
+  const returnShippingFeePaise = selectedReturnItems.length > 0 ? 3000 : 0;
+  const paymentProcessingFeePaise = isOnlineOrder
+    ? selectedReturnItems.reduce((sum, item) => sum + Math.round(item.subtotalPaise * 2 / 100), 0)
+    : 0;
+  const netRefundPaise = refundSubtotalPaise - returnShippingFeePaise - paymentProcessingFeePaise;
+  const returnFeesExceedSubtotal = selectedReturnItems.length > 0 && netRefundPaise <= 0;
 
   // Overlay render
   return (
@@ -1231,14 +1244,35 @@ const ReturnRequestModal = ({ isOpen, onClose, order, onSuccess }) => {
 
             {/* Refund estimate */}
             <div className="bg-green-50 border border-green-200 rounded-xl p-3 mb-3">
+              <div className="space-y-1 text-[10px] text-slate-600">
+                <div className="flex justify-between gap-3">
+                  <span>Returned items subtotal</span>
+                  <span>{formatCurrency(refundSubtotalPaise / 100)}</span>
+                </div>
+                {selectedReturnItems.length > 0 && (
+                  <div className="flex justify-between gap-3">
+                    <span>Return delivery charge (once per request)</span>
+                    <span>-{formatCurrency(returnShippingFeePaise / 100)}</span>
+                  </div>
+                )}
+                {isOnlineOrder && selectedReturnItems.length > 0 && (
+                  <div className="flex justify-between gap-3">
+                    <span>PayU processing charge (2%)</span>
+                    <span>-{formatCurrency(paymentProcessingFeePaise / 100)}</span>
+                  </div>
+                )}
+              </div>
               <div className="text-xs">
-                <span className="font-bold">Estimated Refund:</span> {formatCurrency(refundAmount)}
+                <span className="font-bold">Estimated Refund:</span> {formatCurrency(Math.max(0, netRefundPaise) / 100)}
               </div>
               <div className="text-[10px] text-slate-500 mt-1">
-                {order.paymentMethod === 'online'
-                  ? 'Refund original payment method par item receive aur inspect hone ke baad process hoga. Bank/PayU timing vary kar sakti hai.'
-                  : 'Refund return approval ke baad aapke diye gaye account mein process hoga.'}
+                ₹30 ek return request par ek baar katega. Online orders me returned items ke subtotal ka 2% PayU charge bhi katega; COD me PayU charge nahi lagega. Refund item receive aur inspect hone ke baad process hoga.
               </div>
+              {returnFeesExceedSubtotal && (
+                <div role="alert" className="mt-2 text-[10px] font-semibold text-red-700">
+                  Applicable deductions selected items ke value ke barabar ya usse zyada hain; is selection ke saath return request submit nahi ho sakti.
+                </div>
+              )}
             </div>
 
             {submitError && (
@@ -1249,7 +1283,7 @@ const ReturnRequestModal = ({ isOpen, onClose, order, onSuccess }) => {
 
             <button
               onClick={submitReturn}
-              disabled={submitting}
+              disabled={submitting || returnFeesExceedSubtotal}
               className="w-full bg-orange-500 text-white font-bold py-3 rounded-xl text-sm hover:bg-orange-600 disabled:opacity-50"
             >
               {submitting ? '⏳ Submitting...' : '↩️ Submit Return Request'}
@@ -1263,7 +1297,7 @@ const ReturnRequestModal = ({ isOpen, onClose, order, onSuccess }) => {
             <div className="text-5xl mb-4">✅</div>
             <h3 className="text-lg font-black text-[#0B3C5D] mb-2">Return Submitted!</h3>
             <p className="text-xs text-slate-500 mb-4">
-              Return request admin ko bhej di gayi hai. Item receive aur inspect hone ke baad refund process hoga; online refunds original payment method par aate hain aur processing time gateway/bank par depend karta hai.
+              Return request admin ko bhej di gayi hai. Estimated refund {formatCurrency(Math.max(0, netRefundPaise) / 100)} hai; item receive aur inspect hone ke baad process hoga. Online refund original payment method par aayega.
             </p>
             <button
               onClick={onClose}
@@ -1873,8 +1907,9 @@ const POLICY_CONTENT = {
       ['Eligible items', 'Products must be unused, in original packaging and include all accessories, labels and free items received with the order.'],
       ['Sealed package requirement', 'Returns are accepted only when the original product seal remains intact and the package is unused. Refund is not available for opened, unsealed or tampered products.'],
       ['Return deadline', 'A return request must be submitted within 7 days of delivery. The return option disappears automatically after this period.'],
-      ['Online payment refund', 'Returns and refunds are available only for orders paid online. The exact order ID must be entered to confirm the return request.'],
-      ['Refunds', 'Approved refunds are processed to the original payment method. Cash-on-delivery refunds may require verified bank details.'],
+      ['Return payment methods', 'Eligible cash-on-delivery and online orders can be returned. Online returns must be verified against the original PayU transaction. COD refunds require verified bank details.'],
+      ['Return and payment deductions', 'A flat ₹30 return-delivery charge is deducted once per return request. For online/PayU orders, an additional 2% of the returned item subtotal is deducted as the payment-processing charge; COD returns do not have this 2% charge. If the deductions equal or exceed the returned item value, the return request cannot be submitted.'],
+      ['Refunds', 'Approved refunds are processed after the returned item is received and inspected. Online refunds are sent to the original PayU payment method; COD refunds are sent to the verified bank account provided by the customer.'],
       ['Non-returnable items', 'Personal care, hygiene, opened consumables and specially customized products may not be returnable unless they arrived damaged or defective.']
     ]
   },
@@ -1942,7 +1977,7 @@ const PolicyPage = ({ policy }) => {
           </div>
         )}
 
-        <p className="mt-6 text-right text-xs text-[#777]">Last updated: November 2026</p>
+        <p className="mt-6 text-right text-xs text-[#777]">Last updated: December 2026</p>
       </article>
     </main>
   );
@@ -4130,6 +4165,8 @@ export default function App() {
   const [returnRequests, setReturnRequests] = useState([]);
   const [returnsLoading, setReturnsLoading] = useState(false);
   const [verifyingPaymentId, setVerifyingPaymentId] = useState(null);
+  const [syncingShiprocket, setSyncingShiprocket] = useState(false);
+  const [shiprocketSyncMessage, setShiprocketSyncMessage] = useState('');
   const [updatingReturnId, setUpdatingReturnId] = useState(null);
 
   const updateProductReviewSummary = (productId, summary) => {
@@ -5298,6 +5335,33 @@ export default function App() {
       showToast(error.response?.data?.message || error.message || 'Unable to verify payment', 'error');
     } finally {
       setVerifyingPaymentId(null);
+    }
+  };
+
+  const handleSyncShiprocketOrders = async () => {
+    const token = sessionStorage.getItem('velqra_user_token');
+    if (!token) return showToast('Admin login required', 'error');
+
+    setSyncingShiprocket(true);
+    setShiprocketSyncMessage('');
+    try {
+      const { data } = await axios.post(
+        `${API_URL}/admin/orders/shiprocket/sync-pending`,
+        {},
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (!data.success) throw new Error(data.message || 'Shiprocket sync failed');
+
+      const firstFailure = data.failedOrders?.[0];
+      setShiprocketSyncMessage(
+        `Shiprocket sync complete: ${data.createdOrders} created, ${data.failedOrderCount} failed, ${data.skippedOrders} skipped.` +
+        (firstFailure ? ` First failure (#${firstFailure.id.slice(-6).toUpperCase()}): ${firstFailure.error}` : '')
+      );
+      await fetchOrders();
+    } catch (error) {
+      setShiprocketSyncMessage(error.response?.data?.message || error.message || 'Could not sync orders to Shiprocket.');
+    } finally {
+      setSyncingShiprocket(false);
     }
   };
 
@@ -6821,8 +6885,23 @@ export default function App() {
                     <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden">
                       <div className="px-4 py-4 border-b border-slate-100 flex items-center justify-between">
                         <h3 className="font-extrabold text-base text-slate-800">📦 Orders</h3>
-                        <span className="text-[10px] font-bold uppercase text-slate-400">{orders.length} total</span>
+                        <div className="flex items-center gap-3">
+                          <span className="text-[10px] font-bold uppercase text-slate-400">{orders.length} total</span>
+                          <button
+                            type="button"
+                            onClick={handleSyncShiprocketOrders}
+                            disabled={syncingShiprocket || ordersLoading}
+                            className="rounded-lg bg-[#0B3C5D] px-3 py-2 text-[10px] font-bold text-white hover:bg-[#07263b] disabled:opacity-50"
+                          >
+                            {syncingShiprocket ? 'Syncing Shiprocket…' : 'Sync eligible orders'}
+                          </button>
+                        </div>
                       </div>
+                      {shiprocketSyncMessage && (
+                        <p role="status" className="border-b border-slate-100 bg-slate-50 px-4 py-3 text-xs text-slate-700">
+                          {shiprocketSyncMessage}
+                        </p>
+                      )}
                       <div className="overflow-x-auto">
                         <table className="w-full text-left border-collapse">
                           <thead>
@@ -6872,6 +6951,13 @@ export default function App() {
                                     }`}>
                                       {order.status === 'Payment Verification Pending' ? '⏳ Payment Pending' : order.status}
                                     </span>
+                                    <div className={`mt-1 text-[10px] font-semibold ${
+                                      order.shiprocketStatus === 'created' ? 'text-emerald-700' :
+                                      order.shiprocketStatus === 'failed' ? 'text-red-600' :
+                                      'text-slate-500'
+                                    }`}>
+                                      Shiprocket: {order.shiprocketStatus || 'not_created'}
+                                    </div>
                                   </td>
                                   <td className="py-3 px-4">
                                     <div className="flex flex-col gap-1">
@@ -6952,7 +7038,16 @@ export default function App() {
                                 <td className="max-w-48 break-all px-4 py-3 text-[10px] text-slate-600">
                                   {returnRequest.transactionId || 'COD return'}
                                 </td>
-                                <td className="px-4 py-3 font-bold text-[#0B3C5D]">₹{returnRequest.refundAmount}</td>
+                                <td className="px-4 py-3 font-bold text-[#0B3C5D]">
+                                  <div>₹{Number(returnRequest.refundAmount).toFixed(2)}</div>
+                                  {returnRequest.refundSubtotal > 0 && (
+                                    <div className="mt-1 text-[10px] font-normal text-slate-500">
+                                      Items ₹{returnRequest.refundSubtotal.toFixed(2)} · Fees -₹{(
+                                        returnRequest.returnShippingFee + returnRequest.paymentProcessingFee
+                                      ).toFixed(2)}
+                                    </div>
+                                  )}
+                                </td>
                                 <td className="px-4 py-3">
                                   <div>{returnRequest.status}</div>
                                   {returnRequest.refundProviderStatus && (

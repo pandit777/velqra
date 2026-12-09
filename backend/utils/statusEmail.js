@@ -72,6 +72,15 @@ const RETURN_STATUS_COPY = {
   }
 };
 
+const isValidEmailRecipient = value => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
+
+const getOrderStatusEmailRecipient = order => {
+  const delivery = order?.delivery || {};
+  return [order?.user_email, delivery.email]
+    .map(value => String(value || '').trim())
+    .find(value => isValidEmailRecipient(value)) || '';
+};
+
 const escapeHtml = value => String(value).replace(/[&<>"']/g, character => ({
   '&': '&amp;',
   '<': '&lt;',
@@ -111,7 +120,7 @@ const sendStatusEmail = async (options, dependencies = {}) => {
   if (!email) return { sent: false, reason: 'unsupported_status' };
 
   const recipient = String(options.recipient || '').trim();
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipient)) {
+  if (!isValidEmailRecipient(recipient)) {
     return { sent: false, reason: 'invalid_recipient' };
   }
 
@@ -137,4 +146,4 @@ const sendStatusEmail = async (options, dependencies = {}) => {
   return { sent: true };
 };
 
-module.exports = { buildStatusEmail, sendStatusEmail };
+module.exports = { buildStatusEmail, getOrderStatusEmailRecipient, sendStatusEmail };

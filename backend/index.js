@@ -21,6 +21,7 @@ const {
 const { sendOtpFlow, verifyOtpFlow } = require('./utils/otpflow');
 const { normalizeInternationalPhone, normalizeIndianPhone } = require('./utils/phone');
 const { createShiprocketOrder, getShiprocketErrorMessage } = require('./utils/shiprocket');
+const { calculateReturnRefund } = require('./utils/returnRefund');
 const {
   isValidShiprocketWebhookToken,
   normalizeShiprocketWebhook,
@@ -28,7 +29,7 @@ const {
   canApplyShiprocketOrderStatus
 } = require('./utils/shiprocketWebhook');
 const { canDriverDeliverOrder, canDriverReceiveReturn } = require('./utils/delivery');
-const { sendStatusEmail } = require('./utils/statusEmail');
+const { getOrderStatusEmailRecipient, sendStatusEmail } = require('./utils/statusEmail');
 
 dotenv.config();
 
@@ -880,11 +881,12 @@ const isOnlinePaymentVerified = (order) => {
     order.status_history.some(entry => entry.status === 'Payment Verified' && entry.updatedBy === 'PayU');
 };
 
+const isShiprocketEligibleOrder = (order) => Boolean(order) &&
+  !['Cancelled', 'Payment Failed'].includes(order.status) &&
+  isOnlinePaymentVerified(order);
+
 const syncOrderToShiprocket = async (order, { retry = false } = {}) => {
-  if (!order || ['Cancelled', 'Payment Failed'].includes(order.status) ||
-      !isOnlinePaymentVerified(order)) {
-    return { status: 'not_eligible' };
-  }
+  if (!isShiprocketEligibleOrder(order)) return { status: 'not_eligible' };
 
   const currentStatus = order.shiprocket_status || 'not_created';
   if (currentStatus === 'created' || currentStatus === 'processing') {
@@ -1108,7 +1110,10 @@ const formatReturnRequest = (r) => {
     reason: r.reason,
     description: r.description || '',
     bankDetails: r.bank_details_snapshot || null,
-    refundAmount: r.refund_amount,
+    refundAmount: Number(r.refund_amount) || 0,
+    refundSubtotal: Number(r.refund_subtotal) || 0,
+    returnShippingFee: Number(r.return_shipping_fee) || 0,
+    paymentProcessingFee: Number(r.payment_processing_fee) || 0,
     status: r.status,
     refundRequestId: r.refund_request_id || null,
     refundProviderStatus: r.refund_provider_status || null,
@@ -1121,22 +1126,26 @@ const formatReturnRequest = (r) => {
   };
 };
 
-const dispatchStatusEmail = (kind, status, order) => {
+const dispatchStatusEmail = async (kind, status, order) => {
   const delivery = order?.delivery || {};
-  const recipient = String(order?.user_email || delivery.email || '').trim();
-  void sendStatusEmail({
-    kind,
-    status,
-    orderId: order?.id,
-    recipient,
-    recipientName: order?.user_name || delivery.fullName || ''
-  }).then(result => {
+  try {
+    const result = await sendStatusEmail({
+      kind,
+      status,
+      orderId: order?.id,
+      recipient: getOrderStatusEmailRecipient(order),
+      recipientName: order?.user_name || delivery.fullName || ''
+    });
     if (!result.sent) {
       console.warn(`Status email skipped (${result.reason}): ${kind} ${status} for order ${order?.id || 'unknown'}`);
+    } else {
+      console.log(`Status email sent: ${kind} ${status} for order ${order?.id || 'unknown'}`);
     }
-  }).catch(error => {
+    return result;
+  } catch (error) {
     console.error(`Status email failed: ${kind} ${status} for order ${order?.id || 'unknown'}:`, error.message);
-  });
+    return { sent: false, reason: 'delivery_failed' };
+  }
 };
 
 const dispatchReturnStatusByOrderId = async (orderId, status) => {
@@ -4104,8 +4113,7 @@ app.post('/api/admin/orders/:id/shiprocket/retry', requireAdmin, async (req, res
       .select('*').eq('id', req.params.id).maybeSingle();
     if (error) throw error;
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
-    if (['Cancelled', 'Payment Failed'].includes(order.status) ||
-        !isOnlinePaymentVerified(order)) {
+    if (!isShiprocketEligibleOrder(order)) {
       return res.status(409).json({ success: false, message: 'This order is not eligible for Shiprocket' });
     }
 
@@ -4129,6 +4137,75 @@ app.post('/api/admin/orders/:id/shiprocket/retry', requireAdmin, async (req, res
   } catch (error) {
     console.error('Admin Shiprocket retry failed:', error.message);
     res.status(500).json({ success: false, message: 'Could not retry Shiprocket order sync' });
+  }
+});
+
+app.post('/api/admin/orders/shiprocket/sync-pending', requireAdmin, async (req, res) => {
+  try {
+    if (!String(process.env.SHIPROCKET_EMAIL || '').trim() ||
+        !String(process.env.SHIPROCKET_PASSWORD || '')) {
+      return res.status(503).json({ success: false, message: 'Shiprocket credentials are not configured' });
+    }
+
+    const orders = [];
+    const pageSize = 500;
+    let offset = 0;
+    let totalOrders = null;
+    while (totalOrders === null || offset < totalOrders) {
+      const { data, count, error } = await supabase.from('orders')
+        .select(
+          'id, user_name, user_email, items, total, payment_method, reference_id, delivery, status, status_history, shiprocket_status, shiprocket_order_id, shiprocket_shipment_id',
+          { count: 'exact' }
+        )
+        .order('created_at', { ascending: true })
+        .order('id', { ascending: true })
+        .range(offset, offset + pageSize - 1);
+      if (error) throw error;
+      if (totalOrders === null) totalOrders = count || 0;
+      if (!data?.length) break;
+      orders.push(...data);
+      offset += data.length;
+    }
+
+    const eligibleOrders = orders.filter(order =>
+      ['not_created', 'not_configured', 'failed'].includes(order.shiprocket_status || 'not_created') &&
+      isShiprocketEligibleOrder(order)
+    );
+    const results = new Array(eligibleOrders.length);
+    let nextIndex = 0;
+    const workerCount = Math.min(3, eligibleOrders.length);
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+      while (nextIndex < eligibleOrders.length) {
+        const index = nextIndex++;
+        const order = eligibleOrders[index];
+        try {
+          results[index] = await syncOrderToShiprocket(order, { retry: true });
+        } catch (error) {
+          console.error(`Shiprocket bulk sync failed for ${order.id}:`, error.message);
+          results[index] = { status: 'failed', error: getShiprocketErrorMessage(error) };
+        }
+      }
+    }));
+
+    const failedOrders = results
+      .map((result, index) => ({ result, order: eligibleOrders[index] }))
+      .filter(({ result }) => result.status === 'failed');
+    res.json({
+      success: true,
+      scannedOrders: orders.length,
+      eligibleOrders: eligibleOrders.length,
+      createdOrders: results.filter(result => result.status === 'created').length,
+      failedOrderCount: failedOrders.length,
+      failedOrders: failedOrders.slice(0, 20).map(({ result, order }) => ({
+        id: order.id,
+        error: result.error || 'Shiprocket sync failed'
+      })),
+      pendingOrders: results.filter(result => result.status === 'processing').length,
+      skippedOrders: orders.length - eligibleOrders.length
+    });
+  } catch (error) {
+    console.error('Shiprocket bulk sync failed:', error.message);
+    res.status(500).json({ success: false, message: 'Could not sync database orders to Shiprocket' });
   }
 });
 
@@ -4792,7 +4869,6 @@ app.post('/api/returns', requireAuth, async (req, res) => {
     const orderItems = Array.isArray(order.items) ? order.items : [];
     const returnItems = [];
     const returnedQtyByProduct = new Map();
-    let refundAmount = 0;
 
     for (const sel of items) {
       const pid = sel.productId || sel._id || sel.id;
@@ -4820,7 +4896,14 @@ app.post('/api/returns', requireAuth, async (req, res) => {
           image: match.image || match.imageUrl || ''
         });
       }
-      refundAmount += (Number(match.price) || 0) * qty;
+    }
+
+    const refundBreakdown = calculateReturnRefund(returnItems, order.payment_method);
+    if (refundBreakdown.refundAmount <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'Return deductions equal or exceed the selected items value. Select items with a higher refundable value.'
+      });
     }
 
     const bankSnapshot = bank ? {
@@ -4842,13 +4925,19 @@ app.post('/api/returns', requireAuth, async (req, res) => {
         description: description || '',
         bank_details_snapshot: bankSnapshot,
         payment_transaction_id: isOnlineOrder ? order.reference_id : null,
-        refund_amount: refundAmount,
+        refund_amount: refundBreakdown.refundAmount,
+        refund_subtotal: refundBreakdown.refundSubtotal,
+        return_shipping_fee: refundBreakdown.returnShippingFee,
+        payment_processing_fee: refundBreakdown.paymentProcessingFee,
         status: 'Pending',
         status_history: [{
           status: 'Pending',
           timestamp: now,
           updatedBy: 'Customer',
-          note: 'Return request submitted'
+          note: `Return submitted. Refund ₹${refundBreakdown.refundAmount.toFixed(2)} after ₹${refundBreakdown.returnShippingFee.toFixed(2)} return delivery charge` +
+            (refundBreakdown.paymentProcessingFee
+              ? ` and ₹${refundBreakdown.paymentProcessingFee.toFixed(2)} PayU fee`
+              : '')
         }],
         created_at: now,
         updated_at: now
@@ -4868,7 +4957,7 @@ app.post('/api/returns', requireAuth, async (req, res) => {
       status: 'Return Requested',
       timestamp: now,
       updatedBy: 'Customer',
-      details: `Return request ${returnReq.id} created. Refund ₹${refundAmount}`
+      details: `Return request ${returnReq.id} created. Refund ₹${refundBreakdown.refundAmount.toFixed(2)}`
     });
     const { error: orderUpdateError } = await supabase.from('orders').update({
       status: 'Return Requested',
@@ -4878,7 +4967,7 @@ app.post('/api/returns', requireAuth, async (req, res) => {
     if (orderUpdateError) throw orderUpdateError;
 
     dispatchStatusEmail('return', 'Pending', order);
-    console.log(`↩️ Return requested: order ${orderId}, refund ₹${refundAmount}`);
+    console.log(`↩️ Return requested: order ${orderId}, refund ₹${refundBreakdown.refundAmount.toFixed(2)}`);
 
     res.status(201).json({
       success: true,

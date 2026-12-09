@@ -1,6 +1,10 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { buildStatusEmail, sendStatusEmail } = require('../utils/statusEmail');
+const {
+  buildStatusEmail,
+  getOrderStatusEmailRecipient,
+  sendStatusEmail
+} = require('../utils/statusEmail');
 
 test('builds safe customer email content for order and return milestones', () => {
   const orderEmail = buildStatusEmail({
@@ -26,6 +30,21 @@ test('builds safe customer email content for order and return milestones', () =>
   assert.match(returnEmail.subject, /Return item picked up/);
   assert.match(returnEmail.text, /picked up and marked as received/);
   assert.equal(buildStatusEmail({ kind: 'return', status: 'Unknown', orderId: 'x' }), null);
+});
+
+test('chooses a valid customer email when the account email is blank or invalid', () => {
+  assert.equal(getOrderStatusEmailRecipient({
+    user_email: '   ',
+    delivery: { email: 'customer@gmail.com' }
+  }), 'customer@gmail.com');
+  assert.equal(getOrderStatusEmailRecipient({
+    user_email: 'invalid-address',
+    delivery: { email: ' customer@gmail.com ' }
+  }), 'customer@gmail.com');
+  assert.equal(getOrderStatusEmailRecipient({
+    user_email: 'account@gmail.com',
+    delivery: { email: 'customer@gmail.com' }
+  }), 'account@gmail.com');
 });
 
 test('sends status emails through Resend without exposing provider response details', async () => {

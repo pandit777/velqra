@@ -224,6 +224,9 @@ create table if not exists public.return_requests (
   bank_details_snapshot jsonb not null default '{}'::jsonb,
   payment_transaction_id text,
   refund_amount numeric(12, 2) not null default 0 check (refund_amount >= 0),
+  refund_subtotal numeric(12, 2) not null default 0 check (refund_subtotal >= 0),
+  return_shipping_fee numeric(12, 2) not null default 0 check (return_shipping_fee >= 0),
+  payment_processing_fee numeric(12, 2) not null default 0 check (payment_processing_fee >= 0),
   refund_request_token text,
   refund_request_id text,
   refund_mihpayid text,
@@ -239,6 +242,9 @@ create table if not exists public.return_requests (
 
 alter table public.return_requests
   add column if not exists payment_transaction_id text,
+  add column if not exists refund_subtotal numeric(12, 2) not null default 0 check (refund_subtotal >= 0),
+  add column if not exists return_shipping_fee numeric(12, 2) not null default 0 check (return_shipping_fee >= 0),
+  add column if not exists payment_processing_fee numeric(12, 2) not null default 0 check (payment_processing_fee >= 0),
   add column if not exists refund_request_token text,
   add column if not exists refund_request_id text,
   add column if not exists refund_mihpayid text,
