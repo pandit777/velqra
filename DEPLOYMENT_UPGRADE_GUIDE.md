@@ -15,6 +15,12 @@
 5. Verify the public Supabase anon key can only access public products/reviews under RLS.
 6. Validate PayU callbacks in PayU sandbox before any live rollout.
 
+## Deferred online stock deduction
+
+- Apply `frontend/supabase/migrations/20261209100000_defer_online_stock_deduction.sql` to the test Supabase database and verify COD, pending/successful/failed PayU, cancellation, and product stock edits.
+- Apply the migration to the target Supabase database before deploying the backend; it converts existing pending online reservations into stock holds.
+- Keep online stock holds until the order reaches a terminal state, as configured by this flow.
+
 ## Environment setup
 
 - Backend: `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, `JWT_SECRET`, `FRONTEND_URL`, `BACKEND_URL`.

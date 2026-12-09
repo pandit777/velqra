@@ -87,6 +87,7 @@ create table if not exists public.orders (
   marketing_consent boolean not null default false,
   idempotency_key text,
   stock_reserved boolean not null default false,
+  stock_held boolean not null default false,
   shiprocket_status text not null default 'not_created',
   shiprocket_order_id text,
   shiprocket_shipment_id text,
@@ -275,11 +276,65 @@ alter table public.orders
   add column if not exists marketing_consent boolean not null default false,
   add column if not exists idempotency_key text,
   add column if not exists stock_reserved boolean not null default false,
+  add column if not exists stock_held boolean not null default false,
   add column if not exists shiprocket_status text not null default 'not_created',
   add column if not exists shiprocket_order_id text,
   add column if not exists shiprocket_shipment_id text,
   add column if not exists shiprocket_error text,
   add column if not exists delivery_person_id uuid references public.users (id) on delete set null;
+
+create index if not exists orders_stock_held_idx
+  on public.orders (id)
+  where stock_held = true;
+
+do $$
+declare
+  v_order record;
+  v_item record;
+begin
+  for v_order in
+    select id, items
+      from public.orders
+      where payment_method = 'online'
+        and status = 'Payment Verification Pending'
+        and stock_reserved = true
+      order by id
+      for update
+  loop
+    if jsonb_typeof(v_order.items) is distinct from 'array' then
+      raise exception 'Cannot migrate stock reservation for order %', v_order.id;
+    end if;
+    if jsonb_array_length(v_order.items) = 0 then
+      raise exception 'Cannot migrate stock reservation for order %', v_order.id;
+    end if;
+
+    for v_item in
+      select product_id, sum(qty)::integer as qty
+        from jsonb_to_recordset(v_order.items) as item(product_id uuid, qty integer)
+        group by product_id
+        order by product_id
+    loop
+      if v_item.product_id is null or v_item.qty is null or v_item.qty < 1 then
+        raise exception 'Cannot migrate invalid stock reservation for order %', v_order.id;
+      end if;
+
+      update public.products
+        set stock = stock + v_item.qty,
+            updated_at = now()
+        where id = v_item.product_id;
+      if not found then
+        raise exception 'Cannot find a product while migrating order %', v_order.id;
+      end if;
+    end loop;
+
+    update public.orders
+      set stock_reserved = false,
+          stock_held = true,
+          updated_at = now()
+      where id = v_order.id;
+  end loop;
+end;
+$$;
 
 create index if not exists orders_delivery_person_status_idx
   on public.orders (delivery_person_id, status, updated_at desc);
@@ -345,7 +400,12 @@ on conflict (id) do update set
   allowed_mime_types = excluded.allowed_mime_types;
 
 -- Required by the backend's atomic order, inventory and PayU flows.
-create or replace function public.reserve_order_stock(p_items jsonb)
+create or replace function public.adjust_order_stock(
+  p_items jsonb,
+  p_exclude_order_id uuid,
+  p_decrement boolean,
+  p_require_active boolean
+)
 returns void
 language plpgsql
 security definer
@@ -353,9 +413,13 @@ set search_path = public, pg_temp
 as $$
 declare
   v_item record;
+  v_stock integer;
+  v_held_qty bigint;
 begin
-  if p_items is null or jsonb_typeof(p_items) is distinct from 'array' or
-     jsonb_array_length(p_items) = 0 then
+  if p_items is null or jsonb_typeof(p_items) is distinct from 'array' then
+    raise exception 'Invalid stock reservation item';
+  end if;
+  if jsonb_array_length(p_items) = 0 then
     raise exception 'Invalid stock reservation item';
   end if;
 
@@ -369,18 +433,102 @@ begin
       raise exception 'Invalid stock reservation item';
     end if;
 
-    update public.products
-      set stock = stock - v_item.qty,
-          updated_at = now()
+    perform 1
+      from public.products
       where id = v_item.product_id
-        and is_active = true
-        and stock >= v_item.qty;
+        and (not p_require_active or is_active = true)
+      for update;
     if not found then
       raise exception 'Insufficient stock';
+    end if;
+
+    select stock into v_stock
+      from public.products
+      where id = v_item.product_id;
+
+    select coalesce(sum(held_item.qty), 0)
+      into v_held_qty
+      from public.orders held_order
+      cross join lateral jsonb_to_recordset(held_order.items) as held_item(product_id uuid, qty integer)
+      where held_order.stock_held = true
+        and held_order.id is distinct from p_exclude_order_id
+        and held_item.product_id = v_item.product_id;
+
+    if v_stock < v_held_qty + v_item.qty then
+      raise exception 'Insufficient stock';
+    end if;
+
+    if p_decrement then
+      update public.products
+        set stock = stock - v_item.qty,
+            updated_at = now()
+        where id = v_item.product_id
+          and (not p_require_active or is_active = true);
+      if not found then
+        raise exception 'Insufficient stock';
+      end if;
     end if;
   end loop;
 end;
 $$;
+
+create or replace function public.reserve_order_stock(p_items jsonb)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+begin
+  perform public.adjust_order_stock(p_items, null, true, true);
+end;
+$$;
+
+create or replace function public.hold_order_stock(p_items jsonb)
+returns void
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+begin
+  perform public.adjust_order_stock(p_items, null, false, true);
+end;
+$$;
+
+create or replace function public.prevent_stock_below_order_holds()
+returns trigger
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+  v_held_qty bigint;
+begin
+  if new.stock is not distinct from old.stock then
+    return new;
+  end if;
+
+  select coalesce(sum(held_item.qty), 0)
+    into v_held_qty
+    from public.orders held_order
+    cross join lateral jsonb_to_recordset(held_order.items) as held_item(product_id uuid, qty integer)
+    where held_order.stock_held = true
+      and held_item.product_id = new.id;
+
+  if new.stock < v_held_qty then
+    raise exception using
+      errcode = '23514',
+      message = 'Stock cannot be lower than quantities held for pending online orders';
+  end if;
+
+  return new;
+end;
+$$;
+
+drop trigger if exists products_prevent_stock_below_order_holds on public.products;
+create trigger products_prevent_stock_below_order_holds
+  before update of stock on public.products
+  for each row
+  execute function public.prevent_stock_below_order_holds();
 
 create or replace function public.create_order_with_stock(
   p_order jsonb,
@@ -446,12 +594,16 @@ begin
       end if;
     end if;
 
-    perform public.reserve_order_stock(p_stock_items);
+    if v_payment_method = 'cod' then
+      perform public.reserve_order_stock(p_stock_items);
+    else
+      perform public.hold_order_stock(p_stock_items);
+    end if;
 
     insert into public.orders (
       user_id, user_name, user_email, items, total, payment_method,
       reference_id, delivery, status, status_history, attribution,
-      marketing_consent, idempotency_key, stock_reserved
+      marketing_consent, idempotency_key, stock_reserved, stock_held
     ) values (
       v_user_id,
       coalesce(p_order->>'user_name', ''),
@@ -466,7 +618,8 @@ begin
       coalesce(p_order->'attribution', '{}'::jsonb),
       coalesce((p_order->>'marketing_consent')::boolean, false),
       p_idempotency_key,
-      true
+      v_payment_method = 'cod',
+      v_payment_method = 'online'
     )
     returning id into v_inserted_id;
   exception when unique_violation then
@@ -526,7 +679,12 @@ begin
   end if;
 
   if not v_order.stock_reserved then
-    perform public.reserve_order_stock(v_order.items);
+    if v_order.stock_held then
+      update public.orders
+        set stock_held = false
+        where id = p_order_id;
+    end if;
+    perform public.adjust_order_stock(v_order.items, p_order_id, true, false);
   end if;
 
   v_history := case
@@ -544,6 +702,7 @@ begin
     set status = 'Payment Verified',
         status_history = v_history,
         stock_reserved = true,
+    stock_held = false,
         updated_at = now()
     where id = p_order_id
     returning * into v_order;
@@ -578,8 +737,8 @@ begin
     raise exception 'Payment already in progress';
   end if;
 
-  if not v_order.stock_reserved then
-    perform public.reserve_order_stock(v_order.items);
+  if not v_order.stock_reserved and not v_order.stock_held then
+    perform public.hold_order_stock(v_order.items);
   end if;
 
   update public.orders
@@ -589,7 +748,7 @@ begin
           when jsonb_typeof(p_status_history) = 'array' then p_status_history
           else status_history
         end,
-        stock_reserved = true,
+        stock_held = not v_order.stock_reserved,
         updated_at = now()
     where id = p_order_id
     returning * into v_order;
@@ -624,16 +783,21 @@ begin
   if not found then
     raise exception 'Order not found';
   end if;
-  if v_order.status = p_target_status then
+  if v_order.status = p_target_status and
+     not v_order.stock_reserved and not v_order.stock_held then
     return to_jsonb(v_order);
   end if;
-  if (p_target_status = 'Payment Failed' and
-      (v_order.payment_method <> 'online' or v_order.status <> 'Payment Verification Pending')) or
-     (p_target_status = 'Cancelled' and
-      (v_order.status not in ('Pending', 'Payment Verification Pending', 'Payment Failed', 'Confirmed') or
-       (v_order.payment_method = 'online' and
-        v_order.status = 'Payment Verification Pending' and
-        v_order.reference_id is not null))) then
+  if v_order.status <> p_target_status and
+     (
+       (p_target_status = 'Payment Failed' and
+        (v_order.payment_method <> 'online' or v_order.status <> 'Payment Verification Pending'))
+       or
+       (p_target_status = 'Cancelled' and
+        (v_order.status not in ('Pending', 'Payment Verification Pending', 'Payment Failed', 'Confirmed') or
+         (v_order.payment_method = 'online' and
+          v_order.status = 'Payment Verification Pending' and
+          v_order.reference_id is not null)))
+     ) then
     return to_jsonb(v_order);
   end if;
 
@@ -659,6 +823,7 @@ begin
           else status_history
         end,
         stock_reserved = false,
+        stock_held = false,
         updated_at = now()
     where id = p_order_id
     returning * into v_order;
@@ -666,11 +831,17 @@ begin
 end;
 $$;
 
+revoke all on function public.adjust_order_stock(jsonb, uuid, boolean, boolean) from public, anon, authenticated;
 revoke all on function public.reserve_order_stock(jsonb) from public, anon, authenticated;
+revoke all on function public.hold_order_stock(jsonb) from public, anon, authenticated;
 revoke all on function public.create_order_with_stock(jsonb, jsonb, text, uuid) from public, anon, authenticated;
 revoke all on function public.confirm_order_payment(uuid, text, text) from public, anon, authenticated;
 revoke all on function public.initiate_order_payment(uuid, uuid, text, jsonb) from public, anon, authenticated;
 revoke all on function public.release_order_stock(uuid, text, jsonb) from public, anon, authenticated;
+revoke all on function public.prevent_stock_below_order_holds() from public, anon, authenticated;
+grant execute on function public.adjust_order_stock(jsonb, uuid, boolean, boolean) to service_role;
+grant execute on function public.reserve_order_stock(jsonb) to service_role;
+grant execute on function public.hold_order_stock(jsonb) to service_role;
 grant execute on function public.create_order_with_stock(jsonb, jsonb, text, uuid) to service_role;
 grant execute on function public.confirm_order_payment(uuid, text, text) to service_role;
 grant execute on function public.initiate_order_payment(uuid, uuid, text, jsonb) to service_role;

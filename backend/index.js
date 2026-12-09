@@ -2002,6 +2002,13 @@ app.put('/api/products/update/:id', requireAdmin, async (req, res) => {
     const { data: product, error } = await supabase.from('products').update(updateData).eq('id', req.params.id).select().single();
     if (error) {
       console.error('Product update failed:', error);
+      if (error.code === '23514' &&
+          error.message?.includes('Stock cannot be lower than quantities held')) {
+        return res.status(409).json({
+          success: false,
+          message: 'Stock cannot be lower than quantities held for pending online orders'
+        });
+      }
       const schemaIsOutdated = error.code === 'PGRST204' || error.code === '42703' ||
         /schema cache|column .* does not exist/i.test(error.message || '');
       return res.status(500).json({
