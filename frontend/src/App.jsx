@@ -4237,6 +4237,9 @@ export default function App() {
   const [adminPasswordChangeRequired, setAdminPasswordChangeRequired] = useState(false);
   const [newAdminPassword, setNewAdminPassword] = useState('');
   const [confirmAdminPassword, setConfirmAdminPassword] = useState('');
+  const [currentAdminPassword, setCurrentAdminPassword] = useState('');
+  const [showAdminPasswordForm, setShowAdminPasswordForm] = useState(false);
+  const [adminPasswordChangeError, setAdminPasswordChangeError] = useState('');
   const [adminSetupError, setAdminSetupError] = useState('');
   const [adminPhone, setAdminPhone] = useState('');
   const [adminPhoneLoading, setAdminPhoneLoading] = useState(false);
@@ -4506,7 +4509,7 @@ export default function App() {
       return;
     }
 
-    const orderStatus = paymentMethod === 'online' ? 'Payment Verification Pending' : 'Pending';
+    const orderStatus = paymentMethod === 'online' ? 'Payment Verification Pending' : 'Confirmed';
     const deliveryCharge = calculateDeliveryCharge();
     const promoDiscountAmount = appliedPromo
       ? Math.round(totalCartPrice * (appliedPromo.discount / 100))
@@ -5216,30 +5219,47 @@ export default function App() {
   const handleAdminPasswordChange = async (e) => {
     e.preventDefault();
     setAdminSetupError('');
+    setAdminPasswordChangeError('');
     if (newAdminPassword !== confirmAdminPassword) {
-      setAdminSetupError('Passwords do not match.');
+      if (adminPasswordChangeRequired) setAdminSetupError('Passwords do not match.');
+      else setAdminPasswordChangeError('Passwords do not match.');
       return;
     }
     if (newAdminPassword.length < 12) {
-      setAdminSetupError('Use a password with at least 12 characters.');
+      if (adminPasswordChangeRequired) setAdminSetupError('Use a password with at least 12 characters.');
+      else setAdminPasswordChangeError('Use a password with at least 12 characters.');
+      return;
+    }
+    if (!adminPasswordChangeRequired && !currentAdminPassword) {
+      setAdminPasswordChangeError('Enter your current password.');
       return;
     }
 
     setLoading(true);
     try {
       const token = sessionStorage.getItem('velqra_token');
-      await axios.put(`${API_URL}/admin/password`, { newPassword: newAdminPassword }, {
+      const passwordData = { newPassword: newAdminPassword };
+      if (!adminPasswordChangeRequired) passwordData.currentPassword = currentAdminPassword;
+      await axios.put(`${API_URL}/admin/password`, passwordData, {
         headers: { Authorization: `Bearer ${token}` }
       });
       setNewAdminPassword('');
       setConfirmAdminPassword('');
-      setAdminPasswordChangeRequired(false);
-      setAdminSetupStatus('complete');
-      localStorage.setItem(ADMIN_SETUP_CACHE_KEY, 'true');
-      navigate('/admin');
-      showToast('Admin password updated. The storefront is now available.', 'success');
+      setCurrentAdminPassword('');
+      if (adminPasswordChangeRequired) {
+        setAdminPasswordChangeRequired(false);
+        setAdminSetupStatus('complete');
+        localStorage.setItem(ADMIN_SETUP_CACHE_KEY, 'true');
+        navigate('/admin');
+        showToast('Admin password updated. The storefront is now available.', 'success');
+      } else {
+        setShowAdminPasswordForm(false);
+        showToast('Admin password updated successfully.', 'success');
+      }
     } catch (err) {
-      setAdminSetupError(err.response?.data?.message || 'Could not update the admin password.');
+      const message = err.response?.data?.message || 'Could not update the admin password.';
+      if (adminPasswordChangeRequired) setAdminSetupError(message);
+      else setAdminPasswordChangeError(message);
     } finally {
       setLoading(false);
     }
@@ -5307,6 +5327,11 @@ export default function App() {
     setCurrentUser(null);
     setIsUserLoggedIn(false);
     setCart([]);
+    setCurrentAdminPassword('');
+    setNewAdminPassword('');
+    setConfirmAdminPassword('');
+    setAdminPasswordChangeError('');
+    setShowAdminPasswordForm(false);
     window.dispatchEvent(new Event('velqra-auth-change'));
     showToast('👋 Admin Logged out', 'info');
     navigate('/', { replace: true });
@@ -6637,6 +6662,89 @@ export default function App() {
                     </button>
                   </form>
                   {adminPhoneError && <p role="alert" className="mt-2 text-sm text-red-600">{adminPhoneError}</p>}
+                  <div className="mt-6 border-t border-slate-100 pt-5">
+                    <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                      <div>
+                        <h2 className="text-sm font-extrabold text-slate-800">Admin password</h2>
+                        <p className="mt-1 text-xs text-slate-500">Change the password for this admin account.</p>
+                      </div>
+                      {!showAdminPasswordForm && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAdminPasswordChangeError('');
+                            setShowAdminPasswordForm(true);
+                          }}
+                          className="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-bold text-slate-700 hover:bg-slate-50"
+                        >
+                          Change password
+                        </button>
+                      )}
+                    </div>
+                    {showAdminPasswordForm && (
+                      <form onSubmit={handleAdminPasswordChange} className="mt-4 grid gap-3 sm:grid-cols-3">
+                        <input
+                          type="password"
+                          autoComplete="current-password"
+                          required
+                          value={currentAdminPassword}
+                          onChange={event => setCurrentAdminPassword(event.target.value)}
+                          placeholder="Current password"
+                          aria-label="Current admin password"
+                          className="min-w-0 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-900"
+                        />
+                        <input
+                          type="password"
+                          autoComplete="new-password"
+                          minLength={12}
+                          maxLength={72}
+                          required
+                          value={newAdminPassword}
+                          onChange={event => setNewAdminPassword(event.target.value)}
+                          placeholder="New password (12+ characters)"
+                          aria-label="New admin password"
+                          className="min-w-0 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-900"
+                        />
+                        <input
+                          type="password"
+                          autoComplete="new-password"
+                          minLength={12}
+                          maxLength={72}
+                          required
+                          value={confirmAdminPassword}
+                          onChange={event => setConfirmAdminPassword(event.target.value)}
+                          placeholder="Confirm new password"
+                          aria-label="Confirm new admin password"
+                          className="min-w-0 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-900"
+                        />
+                        {adminPasswordChangeError && (
+                          <p role="alert" className="text-sm text-red-600 sm:col-span-3">{adminPasswordChangeError}</p>
+                        )}
+                        <div className="flex gap-2 sm:col-span-3">
+                          <button
+                            type="submit"
+                            disabled={loading}
+                            className="rounded-xl bg-[#173b32] px-5 py-3 text-sm font-bold text-white disabled:opacity-50"
+                          >
+                            {loading ? 'Saving...' : 'Save new password'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCurrentAdminPassword('');
+                              setNewAdminPassword('');
+                              setConfirmAdminPassword('');
+                              setAdminPasswordChangeError('');
+                              setShowAdminPasswordForm(false);
+                            }}
+                            className="rounded-xl border border-slate-200 px-5 py-3 text-sm font-bold text-slate-700"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </form>
+                    )}
+                  </div>
                 </section>
 
                 <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-start">
@@ -7054,9 +7162,6 @@ export default function App() {
                                         onChange={(e) => handleOrderStatusChange(order._id, e.target.value)}
                                         className="bg-slate-50 border border-slate-200 rounded-lg px-2 py-1 text-xs font-bold"
                                       >
-                                        <option value="Pending">Pending</option>
-                                        <option value="Payment Verification Pending">Payment Pending</option>
-                                        <option value="Payment Verified">Payment Verified</option>
                                         <option value="Confirmed">Confirmed</option>
                                         <option value="Shipped">Shipped</option>
                                         <option value="Delivered">Delivered</option>

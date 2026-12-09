@@ -21,6 +21,12 @@
 - Apply the migration to the target Supabase database before deploying the backend; it converts existing pending online reservations into stock holds.
 - Keep online stock holds until the order reaches a terminal state, as configured by this flow.
 
+## Confirmed order visibility and admin password
+
+- Apply `frontend/supabase/migrations/20261209202200_confirmed_admin_orders.sql` after the stock migration and before deploying the updated backend.
+- COD orders are confirmed after customer OTP verification; online orders are confirmed only after PayU verifies payment. Unconfirmed online orders remain stored but are excluded from the Admin order list.
+- Admin password changes require the current password, except for the required initial-password setup.
+
 ## Environment setup
 
 - Backend: `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, `JWT_SECRET`, `FRONTEND_URL`, `BACKEND_URL`.

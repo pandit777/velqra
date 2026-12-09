@@ -336,6 +336,43 @@ begin
 end;
 $$;
 
+update public.orders
+  set status = case when status = 'Pending' then 'Confirmed' else status end,
+      status_history = case
+        when status_history @> '[{"status":"Confirmed"}]'::jsonb then status_history
+        else (
+          case
+            when jsonb_typeof(status_history) = 'array' then status_history
+            else '[]'::jsonb
+          end
+        ) || jsonb_build_array(jsonb_build_object(
+          'status', 'Confirmed',
+          'timestamp', coalesce(created_at, now()),
+          'updatedBy', 'Customer OTP',
+          'details', 'Order confirmation OTP verified'
+        ))
+      end,
+      updated_at = case when status = 'Pending' then now() else updated_at end
+  where payment_method = 'cod'
+    and (status = 'Pending' or not (status_history @> '[{"status":"Confirmed"}]'::jsonb));
+
+update public.orders
+  set status = 'Confirmed',
+      status_history = (
+        case
+          when jsonb_typeof(status_history) = 'array' then status_history
+          else '[]'::jsonb
+        end
+      ) || jsonb_build_array(jsonb_build_object(
+        'status', 'Confirmed',
+        'timestamp', coalesce(updated_at, now()),
+        'updatedBy', 'PayU',
+        'details', 'PayU payment verified'
+      )),
+      updated_at = now()
+  where payment_method = 'online'
+    and status = 'Payment Verified';
+
 create index if not exists orders_delivery_person_status_idx
   on public.orders (delivery_person_id, status, updated_at desc);
 
@@ -696,10 +733,15 @@ begin
     'timestamp', now(),
     'updatedBy', 'PayU',
     'details', 'PayU ID: ' || coalesce(nullif(p_mihpayid, ''), 'N/A')
+  ), jsonb_build_object(
+    'status', 'Confirmed',
+    'timestamp', now(),
+    'updatedBy', 'PayU',
+    'details', 'Payment captured and order confirmed'
   ));
 
   update public.orders
-    set status = 'Payment Verified',
+    set status = 'Confirmed',
         status_history = v_history,
         stock_reserved = true,
     stock_held = false,

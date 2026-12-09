@@ -34,6 +34,7 @@ const {
 } = require('./utils/shiprocketWebhook');
 const { canDriverDeliverOrder, canDriverReceiveReturn } = require('./utils/delivery');
 const { getOrderStatusEmailRecipient, sendStatusEmail } = require('./utils/statusEmail');
+const { hasPayuPaymentConfirmation, isAdminOrderVisible } = require('./utils/orderVisibility');
 
 dotenv.config();
 
@@ -609,11 +610,21 @@ app.put('/api/admin/password', requireAdmin, async (req, res) => {
     const admin = req.adminUser;
     if (!admin) return res.status(403).json({ success: false, message: 'Admin access required' });
 
-    const { newPassword } = req.body || {};
+    const { currentPassword, newPassword } = req.body || {};
     if (typeof newPassword !== 'string' || Buffer.byteLength(newPassword, 'utf8') < 12 ||
         Buffer.byteLength(newPassword, 'utf8') > 72) {
       return res.status(400).json({ success: false, message: 'New password must be 12-72 bytes long' });
     }
+
+    const initialPasswordChangeRequired = hasValidInitialAdminPassword &&
+      await bcrypt.compare(initialAdminPassword, admin.password);
+    if (!initialPasswordChangeRequired &&
+        (typeof currentPassword !== 'string' ||
+         Buffer.byteLength(currentPassword, 'utf8') > 72 ||
+         !await bcrypt.compare(currentPassword, admin.password))) {
+      return res.status(401).json({ success: false, message: 'Current password is incorrect' });
+    }
+
     if (await bcrypt.compare(newPassword, admin.password)) {
       return res.status(400).json({ success: false, message: 'Choose a password different from your current password' });
     }
@@ -881,8 +892,7 @@ const formatOrder = (order, includeAttribution = false) => {
 
 const isOnlinePaymentVerified = (order) => {
   if ((order.payment_method || 'cod') !== 'online') return true;
-  return Array.isArray(order.status_history) &&
-    order.status_history.some(entry => entry.status === 'Payment Verified' && entry.updatedBy === 'PayU');
+  return hasPayuPaymentConfirmation(order);
 };
 
 const isShiprocketEligibleOrder = (order) => Boolean(order) &&
@@ -3295,7 +3305,7 @@ const markPayuOrderVerified = async (order, transaction) => {
   if (!updatedOrder) throw new Error('PayU confirmation returned no order');
   if (confirmation.updated) {
     void sendMetaPurchaseEvent(updatedOrder);
-    dispatchStatusEmail('order', 'Payment Verified', updatedOrder);
+    dispatchStatusEmail('order', 'Confirmed', updatedOrder);
   }
   const shiprocketStatus = updatedOrder.shiprocket_status || 'not_created';
   if (['not_created', 'not_configured'].includes(shiprocketStatus)) {
@@ -3757,7 +3767,7 @@ app.post('/api/orders', optionalAuth, guestCheckoutRateLimit, async (req, res) =
       });
     }
 
-    const initialStatus = paymentMethod === 'online' ? 'Payment Verification Pending' : 'Pending';
+    const initialStatus = paymentMethod === 'online' ? 'Payment Verification Pending' : 'Confirmed';
     const alternatePhone = normalizeIndianPhone(delivery.alternatePhone);
 
     const orderData = {
@@ -3785,7 +3795,9 @@ app.post('/api/orders', optionalAuth, guestCheckoutRateLimit, async (req, res) =
       },
       status: initialStatus,
       status_history: [{
-        status: initialStatus, timestamp: new Date().toISOString(), updatedBy: 'System'
+        status: initialStatus,
+        timestamp: new Date().toISOString(),
+        updatedBy: paymentMethod === 'cod' ? 'Customer OTP' : 'System'
       }]
     };
 
@@ -3864,7 +3876,9 @@ app.get('/api/orders', requireAuth, async (req, res) => {
     const { data: orders, error } = await query;
     if (error) return res.status(500).json({ success: false, message: 'Error' });
 
-    const visibleOrders = orders || [];
+    const visibleOrders = isAdmin
+      ? (orders || []).filter(isAdminOrderVisible)
+      : orders || [];
     const orderIds = visibleOrders.map(order => order.id);
     const { data: returnRequests, error: returnError } = orderIds.length
       ? await supabase.from('return_requests')
@@ -4734,20 +4748,22 @@ app.get('/api/admin/orders', requireAdmin, async (req, res) => {
     const { data: fetchedOrders, error } = await query.order('created_at', { ascending: false });
     if (error) return res.status(500).json({ success: false, message: 'Error' });
 
-    const visibleOrders = fetchedOrders || [];
+    const visibleOrders = (fetchedOrders || []).filter(isAdminOrderVisible);
     const parsedPage = Math.max(1, Number.parseInt(page, 10) || 1);
     const parsedLimit = Math.min(100, Math.max(1, Number.parseInt(limit, 10) || 10));
     const skip = (parsedPage - 1) * parsedLimit;
     const orders = visibleOrders.slice(skip, skip + parsedLimit);
 
-    const { data: statusCounts, error: countsError } = await supabase.from('orders').select('status');
+    const { data: statusCounts, error: countsError } = await supabase
+      .from('orders')
+      .select('status, payment_method, status_history');
     if (countsError) return res.status(500).json({ success: false, message: 'Unable to load order counts' });
     const counts = {
       all: 0, Pending: 0, 'Payment Verification Pending': 0,
       'Payment Verified': 0, 'Payment Failed': 0, Confirmed: 0, Shipped: 0, Delivered: 0, Cancelled: 0
     };
     if (statusCounts) {
-      statusCounts.forEach(item => {
+      statusCounts.filter(isAdminOrderVisible).forEach(item => {
         counts.all++;
         if (Object.prototype.hasOwnProperty.call(counts, item.status)) counts[item.status]++;
       });
