@@ -7,12 +7,12 @@
       "destination": "https://velqra-aeap.onrender.com/api/sitemap.xml"
     },
     {
-      "source": "/api/(.*)",
-      "destination": "https://velqra-aeap.onrender.com/api/$1"
+      "source": "/api/:path*",
+      "destination": "https://velqra-aeap.onrender.com/api/:path*"
     },
     {
-      "source": "/uploads/(.*)",
-      "destination": "https://velqra-aeap.onrender.com/uploads/$1"
+      "source": "/uploads/:path*",
+      "destination": "https://velqra-aeap.onrender.com/uploads/:path*"
     },
     {
       "source": "/(.*)",
