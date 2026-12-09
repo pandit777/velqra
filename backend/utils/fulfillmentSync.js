@@ -1,7 +1,7 @@
-const isAutoShiprocketSyncCandidate = (order, onlinePaymentVerified = false) => {
+const isAdminShiprocketRetryCandidate = (order, onlinePaymentVerified = false) => {
   if (!order ||
       !['Pending', 'Payment Verified', 'Confirmed'].includes(order.status) ||
-      !['not_created', 'not_configured'].includes(order.shiprocket_status || 'not_created')) {
+      !['not_created', 'not_configured', 'failed'].includes(order.shiprocket_status || 'not_created')) {
     return false;
   }
 
@@ -9,4 +9,8 @@ const isAutoShiprocketSyncCandidate = (order, onlinePaymentVerified = false) => 
     (order.payment_method === 'online' && onlinePaymentVerified);
 };
 
-module.exports = { isAutoShiprocketSyncCandidate };
+const isAutoShiprocketSyncCandidate = (order, onlinePaymentVerified = false) =>
+  isAdminShiprocketRetryCandidate(order, onlinePaymentVerified) &&
+  (order.shiprocket_status || 'not_created') !== 'failed';
+
+module.exports = { isAdminShiprocketRetryCandidate, isAutoShiprocketSyncCandidate };

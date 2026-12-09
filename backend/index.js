@@ -21,7 +21,10 @@ const {
 const { sendOtpFlow, verifyOtpFlow } = require('./utils/otpflow');
 const { normalizeInternationalPhone, normalizeIndianPhone } = require('./utils/phone');
 const { createShiprocketOrder, getShiprocketErrorMessage } = require('./utils/shiprocket');
-const { isAutoShiprocketSyncCandidate } = require('./utils/fulfillmentSync');
+const {
+  isAdminShiprocketRetryCandidate,
+  isAutoShiprocketSyncCandidate
+} = require('./utils/fulfillmentSync');
 const { calculateReturnRefund } = require('./utils/returnRefund');
 const {
   isValidShiprocketWebhookToken,
@@ -4243,7 +4246,7 @@ app.post('/api/admin/orders/:id/shiprocket/retry', requireAdmin, async (req, res
       .select('*').eq('id', req.params.id).maybeSingle();
     if (error) throw error;
     if (!order) return res.status(404).json({ success: false, message: 'Order not found' });
-    if (!isShiprocketEligibleOrder(order)) {
+    if (!isAdminShiprocketRetryCandidate(order, isOnlinePaymentVerified(order))) {
       return res.status(409).json({ success: false, message: 'This order is not eligible for Shiprocket' });
     }
 

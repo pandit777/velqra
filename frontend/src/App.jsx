@@ -30,6 +30,17 @@ const API_URL = API_BASE;
 const AUTH_URL = `${API_URL}/auth`;
 const DEFAULT_COUNTRY = { name: 'India', isoCode: 'IN', phonecode: '91' };
 const PRODUCTS_CACHE_KEY = 'velqra_products_cache_v2';
+const isShiprocketOrderRetryable = (order) => {
+  const shiprocketStatus = order.shiprocketStatus || 'not_created';
+  const isPaymentVerified = (order.paymentMethod || 'cod') !== 'online' ||
+    (Array.isArray(order.statusHistory) &&
+      order.statusHistory.some(entry =>
+        entry.status === 'Payment Verified' && entry.updatedBy === 'PayU'
+      ));
+  return ['Pending', 'Payment Verified', 'Confirmed'].includes(order.status) &&
+    ['not_created', 'not_configured', 'failed'].includes(shiprocketStatus) &&
+    isPaymentVerified;
+};
 const EXCHANGE_RATES_CACHE_KEY = 'velqra_exchange_rates';
 const ADMIN_SETUP_CACHE_KEY = 'velqra_admin_setup_complete';
 const EXCHANGE_RATE_API_URL = 'https://api.frankfurter.dev/v2/rates';
@@ -4167,6 +4178,7 @@ export default function App() {
   const [verifyingPaymentId, setVerifyingPaymentId] = useState(null);
   const [syncingShiprocket, setSyncingShiprocket] = useState(false);
   const [shiprocketSyncMessage, setShiprocketSyncMessage] = useState('');
+  const [retryingShiprocketOrderId, setRetryingShiprocketOrderId] = useState(null);
   const [updatingReturnId, setUpdatingReturnId] = useState(null);
 
   const updateProductReviewSummary = (productId, summary) => {
@@ -5362,6 +5374,45 @@ export default function App() {
       setShiprocketSyncMessage(error.response?.data?.message || error.message || 'Could not sync orders to Shiprocket.');
     } finally {
       setSyncingShiprocket(false);
+    }
+  };
+
+  const handleRetryShiprocketOrder = async (orderId) => {
+    const token = sessionStorage.getItem('velqra_user_token');
+    if (!token) return showToast('Admin login required', 'error');
+
+    setRetryingShiprocketOrderId(orderId);
+    try {
+      const { data } = await axios.post(
+        `${API_URL}/admin/orders/${orderId}/shiprocket/retry`,
+        {},
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (!data.success) throw new Error(data.message || 'Shiprocket retry failed');
+
+      setOrders(current => current.map(order => order._id === orderId
+        ? {
+            ...order,
+            shiprocketStatus: data.shiprocketStatus,
+            shiprocketOrderId: data.shiprocketOrderId,
+            shiprocketShipmentId: data.shiprocketShipmentId
+          }
+        : order
+      ));
+      showToast(data.shiprocketStatus === 'created'
+        ? 'Order synced to Shiprocket successfully'
+        : `Shiprocket status: ${data.shiprocketStatus}`, 'success');
+      await fetchOrders();
+    } catch (error) {
+      showToast(
+        error.response?.data?.error ||
+        error.response?.data?.message ||
+        error.message ||
+        'Could not retry Shiprocket order',
+        'error'
+      );
+    } finally {
+      setRetryingShiprocketOrderId(null);
     }
   };
 
@@ -6961,6 +7012,23 @@ export default function App() {
                                   </td>
                                   <td className="py-3 px-4">
                                     <div className="flex flex-col gap-1">
+                                      {isShiprocketOrderRetryable(order) && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleRetryShiprocketOrder(order._id)}
+                                          disabled={
+                                            retryingShiprocketOrderId === order._id ||
+                                            syncingShiprocket
+                                          }
+                                          className="rounded-lg bg-[#0B3C5D] px-2 py-1 text-[10px] font-bold text-white disabled:opacity-50"
+                                        >
+                                          {retryingShiprocketOrderId === order._id
+                                            ? 'Retrying Shiprocket…'
+                                            : order.shiprocketStatus === 'not_created'
+                                              ? 'Sync Shiprocket'
+                                              : 'Retry Shiprocket'}
+                                        </button>
+                                      )}
                                       {canPrintShippingLabel(order) && (
                                         <button
                                           type="button"
