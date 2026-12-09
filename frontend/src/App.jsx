@@ -6468,7 +6468,7 @@ export default function App() {
                                   </div>
                                   <div className="p-3 sm:p-5">
                                     <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-[#62645d]">{product.category || 'Botanical'}</p>
-                                    <h2 className="mt-2 min-h-[44px] font-serif text-base sm:text-xl leading-tight text-[#1d1d1b]">{product.name}</h2>
+                                    <h2 className="mt-2 line-clamp-2 min-h-[2.1em] font-serif text-base leading-tight text-[#1d1d1b] sm:text-xl">{product.name}</h2>
                                     <div className="mt-4 flex items-baseline gap-2">
                                       <strong className="text-base sm:text-lg text-[#173b32]">{formatPrice(price)}</strong>
                                       {originalPrice > price && <span className="text-xs text-[#6b6b65] line-through">{formatPrice(originalPrice)}</span>}

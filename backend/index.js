@@ -21,6 +21,7 @@ const {
 const { sendOtpFlow, verifyOtpFlow } = require('./utils/otpflow');
 const { normalizeInternationalPhone, normalizeIndianPhone } = require('./utils/phone');
 const { createShiprocketOrder, getShiprocketErrorMessage } = require('./utils/shiprocket');
+const { isAutoShiprocketSyncCandidate } = require('./utils/fulfillmentSync');
 const { calculateReturnRefund } = require('./utils/returnRefund');
 const {
   isValidShiprocketWebhookToken,
@@ -916,8 +917,8 @@ const syncOrderToShiprocket = async (order, { retry = false } = {}) => {
     updated_at: new Date().toISOString()
   }).eq('id', order.id);
   claim = retry
-    ? claim.in('shiprocket_status', ['not_created', 'not_configured', 'failed'])
-    : claim.eq('shiprocket_status', 'not_created');
+    ? claim.or('shiprocket_status.is.null,shiprocket_status.in.(not_created,not_configured,failed)')
+    : claim.or('shiprocket_status.is.null,shiprocket_status.eq.not_created');
 
   const { data: claimedOrder, error: claimError } = await claim.select('id').maybeSingle();
   if (claimError) {
@@ -3286,8 +3287,11 @@ const markPayuOrderVerified = async (order, transaction) => {
     void sendMetaPurchaseEvent(updatedOrder);
     dispatchStatusEmail('order', 'Payment Verified', updatedOrder);
   }
-  if ((updatedOrder.shiprocket_status || 'not_created') === 'not_created') {
-    const shippingSync = await syncOrderToShiprocket(updatedOrder);
+  const shiprocketStatus = updatedOrder.shiprocket_status || 'not_created';
+  if (['not_created', 'not_configured'].includes(shiprocketStatus)) {
+    const shippingSync = await syncOrderToShiprocket(updatedOrder, {
+      retry: shiprocketStatus === 'not_configured'
+    });
     updatedOrder.shiprocket_status = shippingSync.status;
     updatedOrder.shiprocket_order_id = shippingSync.orderId || null;
     updatedOrder.shiprocket_shipment_id = shippingSync.shipmentId || null;
@@ -3297,8 +3301,11 @@ const markPayuOrderVerified = async (order, transaction) => {
 
 const verifyAndUpdatePayuOrder = async (order) => {
   if (isOnlinePaymentVerified(order)) {
-    if ((order.shiprocket_status || 'not_created') === 'not_created') {
-      const shippingSync = await syncOrderToShiprocket(order);
+    const shiprocketStatus = order.shiprocket_status || 'not_created';
+    if (['not_created', 'not_configured'].includes(shiprocketStatus)) {
+      const shippingSync = await syncOrderToShiprocket(order, {
+        retry: shiprocketStatus === 'not_configured'
+      });
       order = {
         ...order,
         shiprocket_status: shippingSync.status,
@@ -3321,6 +3328,129 @@ const verifyAndUpdatePayuOrder = async (order) => {
     verified: isOnlinePaymentVerified(confirmedOrder),
     order: confirmedOrder
   };
+};
+
+const FULFILLMENT_RECONCILIATION_INTERVAL_MS = 5 * 60 * 1000;
+const PAYU_AUTO_VERIFY_BATCH_SIZE = 20;
+const FULFILLMENT_SYNC_PAGE_SIZE = 500;
+const SHIPROCKET_AUTO_SYNC_BATCH_SIZE = 50;
+const FULFILLMENT_SYNC_CONCURRENCY = 3;
+let fulfillmentReconciliationRunning = false;
+
+const touchPendingPayuOrder = async (order) => {
+  const { error } = await supabase.from('orders')
+    .update({ updated_at: new Date().toISOString() })
+    .eq('id', order.id)
+    .eq('status', 'Payment Verification Pending');
+  if (error) {
+    console.error(`Could not update PayU verification cursor for ${order.id}:`, error.message);
+  }
+};
+
+const reconcilePendingPayuOrders = async () => {
+  if (!payuKey || !payuSalt) return;
+
+  const { data: pendingOrders, error } = await supabase.from('orders')
+    .select('*')
+    .eq('payment_method', 'online')
+    .eq('status', 'Payment Verification Pending')
+    .order('updated_at', { ascending: true })
+    .order('id', { ascending: true })
+    .limit(PAYU_AUTO_VERIFY_BATCH_SIZE);
+  if (error) throw error;
+
+  const ordersToCheck = pendingOrders || [];
+  let nextIndex = 0;
+  const workerCount = Math.min(FULFILLMENT_SYNC_CONCURRENCY, ordersToCheck.length);
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (nextIndex < ordersToCheck.length) {
+      const order = ordersToCheck[nextIndex++];
+      try {
+        await verifyAndUpdatePayuOrder(order);
+      } catch (verificationError) {
+        console.error(`Background PayU verification failed for ${order.id}:`, verificationError.message);
+      }
+      await touchPendingPayuOrder(order);
+    }
+  }));
+};
+
+const getPendingShiprocketOrders = async () => {
+  const orders = [];
+  let offset = 0;
+  let totalOrders = null;
+  while (orders.length < SHIPROCKET_AUTO_SYNC_BATCH_SIZE &&
+      (totalOrders === null || offset < totalOrders)) {
+    const { data, count, error } = await supabase.from('orders')
+      .select(
+        'id, user_name, user_email, items, total, payment_method, reference_id, delivery, status, status_history, shiprocket_status, shiprocket_order_id, shiprocket_shipment_id',
+        { count: 'exact' }
+      )
+      .in('status', ['Pending', 'Payment Verified', 'Confirmed'])
+      .or('shiprocket_status.is.null,shiprocket_status.in.(not_created,not_configured)')
+      .order('created_at', { ascending: true })
+      .order('id', { ascending: true })
+      .range(offset, offset + FULFILLMENT_SYNC_PAGE_SIZE - 1);
+    if (error) throw error;
+    if (totalOrders === null) totalOrders = count || 0;
+    if (!data?.length) break;
+    orders.push(...data.filter(order =>
+      isAutoShiprocketSyncCandidate(order, isOnlinePaymentVerified(order))
+    ));
+    if (orders.length >= SHIPROCKET_AUTO_SYNC_BATCH_SIZE) break;
+    offset += data.length;
+  }
+
+  return orders.slice(0, SHIPROCKET_AUTO_SYNC_BATCH_SIZE);
+};
+
+const reconcilePendingShiprocketOrders = async () => {
+  if (!String(process.env.SHIPROCKET_EMAIL || '').trim() ||
+      !String(process.env.SHIPROCKET_PASSWORD || '')) return;
+
+  const eligibleOrders = await getPendingShiprocketOrders();
+  let nextIndex = 0;
+  const workerCount = Math.min(FULFILLMENT_SYNC_CONCURRENCY, eligibleOrders.length);
+  const results = new Array(eligibleOrders.length);
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (nextIndex < eligibleOrders.length) {
+      const index = nextIndex++;
+      const order = eligibleOrders[index];
+      try {
+        results[index] = await syncOrderToShiprocket(order, { retry: true });
+      } catch (error) {
+        console.error(`Background Shiprocket sync failed for ${order.id}:`, error.message);
+        results[index] = { status: 'failed' };
+      }
+    }
+  }));
+
+  const createdCount = results.filter(result => result?.status === 'created').length;
+  const failedCount = results.filter(result => result?.status === 'failed').length;
+  if (eligibleOrders.length) {
+    console.log(
+      `Background Shiprocket sync checked ${eligibleOrders.length} orders; created ${createdCount}, failed ${failedCount}`
+    );
+  }
+};
+
+const reconcileFulfillmentOrders = async () => {
+  if (fulfillmentReconciliationRunning) return;
+  fulfillmentReconciliationRunning = true;
+  try {
+    try {
+      await reconcilePendingPayuOrders();
+    } catch (error) {
+      console.error('Background PayU reconciliation failed:', error.message);
+    }
+    try {
+      await reconcilePendingShiprocketOrders();
+    } catch (error) {
+      console.error('Background Shiprocket reconciliation failed:', error.message);
+    }
+  } finally {
+    fulfillmentReconciliationRunning = false;
+  }
 };
 
 const payuReturnUrl = (order, params) => {
@@ -5523,6 +5653,12 @@ ensureBootstrapAdmin().then(() => {
     console.log(`📁 Uploads: ${uploadsDir}`);
     console.log(`📱 OTPFlow: ${otpFlowApiKey ? 'Live' : (smsTestMode ? '🧪 Test Mode' : 'Not configured')}`);
     console.log(`📧 Email: ❌ DISABLED`);
+    void reconcileFulfillmentOrders();
+    const fulfillmentReconciliationTimer = setInterval(
+      () => void reconcileFulfillmentOrders(),
+      FULFILLMENT_RECONCILIATION_INTERVAL_MS
+    );
+    fulfillmentReconciliationTimer.unref();
   });
 }).catch(error => {
   console.error('Admin account initialization failed:', error.code || 'database error');
